@@ -28,8 +28,8 @@ os.environ.update({
     "FACTGRID_CHAT_PROFILES": os.path.join(_TMP, "profiles.json"),
     "FACTGRID_CHAT_HISTORY": os.path.join(_TMP, "history"),
     "FACTGRID_CHAT_USAGE": os.path.join(_TMP, "usage.jsonl"),
-    "FACTGRID_CHAT_MODEL": "openai/gpt-5.6-luna",
-    "FACTGRID_CHAT_MODELS": "openai/gpt-5.6-luna",
+    "FACTGRID_CHAT_MODEL": "openai/gpt-6-luna",
+    "FACTGRID_CHAT_MODELS": "openai/gpt-6-luna",
     "FACTGRID_OAUTH_KEY": "", "FACTGRID_OAUTH_SECRET": "",
     "OPENAI_API_KEY": "", "DEEPSEEK_API_KEY": "", "ANTHROPIC_API_KEY": "",
     "OPENROUTER_API_KEY": "", "MW_DB_PASSWORD": "",
@@ -197,7 +197,7 @@ def _lauf(backend, chat_id: str, frage: str = "Wie viele?") -> list[dict]:
     chat = server.get_chat(USER, chat_id, create=True)
 
     async def run():
-        return [ev async for ev in server.run_turn(backend, "gpt-5.6-luna", USER, chat, frage)]
+        return [ev async for ev in server.run_turn(backend, "gpt-6-luna", USER, chat, frage)]
 
     return asyncio.run(run())
 
@@ -226,7 +226,7 @@ def test_one_line_per_answer_sums_the_whole_tool_loop():
     zeilen = _zeilen()
     assert len(zeilen) == 1
     z = zeilen[0]
-    assert z["user"] == USER and z["model"] == "openai/gpt-5.6-luna" and z["chat"] == cid
+    assert z["user"] == USER and z["model"] == "openai/gpt-6-luna" and z["chat"] == cid
     assert z["steps"] == 2                                  # zwei Requests im Tool-Loop
     assert (z["input"], z["cached"], z["cache_write"], z["output"]) == (2500, 2000, 0, 80)
     assert z["key"] == "profil"                             # auf eigenen Schlüssel gegangen
@@ -246,13 +246,13 @@ def test_the_model_the_api_really_served_is_noted_when_it_differs():
     cid = "cccc1111-2222-4333-8444-555555555555"
     server.USAGE_PATH = Path(_TMP) / "modell.jsonl"
     server.USAGE_PATH.unlink(missing_ok=True)
-    backend = FakeBackend([{"text": "Fünf.", "calls": [], "model_used": "gpt-5.6-luna-2026-04-01",
+    backend = FakeBackend([{"text": "Fünf.", "calls": [], "model_used": "gpt-6-luna-2026-04-01",
                             "usage": {"input": 10, "cached": 0, "cache_write": 0, "output": 2}}])
     _lauf(backend, cid)
     z = _zeilen()[-1]
-    assert z["model"] == "openai/gpt-5.6-luna" and z["model_api"] == "gpt-5.6-luna-2026-04-01"
+    assert z["model"] == "openai/gpt-6-luna" and z["model_api"] == "gpt-6-luna-2026-04-01"
 
-    backend = FakeBackend([{"text": "Sechs.", "calls": [], "model_used": "gpt-5.6-luna",
+    backend = FakeBackend([{"text": "Sechs.", "calls": [], "model_used": "gpt-6-luna",
                             "usage": {"input": 10, "cached": 0, "cache_write": 0, "output": 2}}])
     _lauf(backend, cid, "Und?")
     assert "model_api" not in _zeilen()[-1]
@@ -277,7 +277,7 @@ def test_a_broken_ledger_never_breaks_an_answer():
 # Auszählen (scripts/chat_usage.py)
 # ---------------------------------------------------------------------------
 ZEILEN = [
-    {"ts": "2026-09-18T10:00:00", "user": "Olaf Simons", "model": "openai/gpt-5.6-luna",
+    {"ts": "2026-09-18T10:00:00", "user": "Olaf Simons", "model": "openai/gpt-6-luna",
      "input": 48213, "cached": 31002, "cache_write": 0, "output": 1877, "steps": 3,
      "seconds": 21.4, "chat": "a", "key": "profil"},
     {"ts": "2026-09-19T09:00:00", "user": "Tinghui Duan", "model": "deepseek/deepseek-flash",
@@ -359,6 +359,34 @@ def test_report_names_answers_without_numbers():
         sys.argv = argv
     assert "ohne Tokenzahlen" not in puffer2.getvalue()
 
+
+
+def test_report_shows_voice_minutes_only_when_there_are_voice_sessions():
+    """GPT-Live: abgerechnet wird die Sprechdauer; ein Gespräch ohne Recherche hat keine
+    Tokens, ist aber keine Lücke in den Zahlen."""
+    import io
+    import contextlib
+    ohne_sprache = chat_usage.table(chat_usage.group(chat_usage.read(_ledger()), "user"), "T")
+    assert "Sprache" not in ohne_sprache
+    path = Path(_TMP) / "sprache.jsonl"
+    zeilen = ZEILEN + [{"ts": "2026-12-05T10:00:00", "user": "_telefon", "model": "openai/gpt-live-1.1",
+                        "input": 0, "cached": 0, "cache_write": 0, "output": 0, "steps": 0,
+                        "seconds": 95.0, "chat": "e", "key": "server", "voice_seconds": 90.0,
+                        "backend": "openai/gpt-6-luna", "transport": "sip"}]
+    path.write_text("\n".join(json.dumps(z, ensure_ascii=False) for z in zeilen), encoding="utf-8")
+    gruppen = chat_usage.group(chat_usage.read(path), "user")
+    assert gruppen["_telefon"]["sprache"] == 90.0 and gruppen["Olaf Simons"]["sprache"] == 0
+    text = chat_usage.table(gruppen, "T")
+    kopf, summe = text.splitlines()[2], text.strip().splitlines()[-1]
+    assert kopf.rstrip().endswith("Sprache") and summe.rstrip().endswith("1,5")   # 90 s = 1,5 min
+    puffer, argv = io.StringIO(), sys.argv
+    sys.argv = ["chat_usage.py", "--file", str(path)]
+    try:
+        with contextlib.redirect_stdout(puffer):
+            chat_usage.main()
+    finally:
+        sys.argv = argv
+    assert "ohne Tokenzahlen" not in puffer.getvalue()
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

@@ -40,9 +40,14 @@ Anmeldung gelesen (nicht geschrieben) werden kann; wer angemeldet ist, kann es �
 Die Oberfläche bietet jede Tabelle und jeden ```tsv/```csv-Codeblock einer Antwort als
 Datei zum Herunterladen an (im Browser aus dem Angezeigten gebaut, ohne Umweg über den
 Server). Der umgekehrte Weg - Dateien an eine Frage hängen - ist bewusst nicht da.
+
+Sprechen statt tippen: GPT-Live (chat/live.py) im Browser per WebRTC (/api/live/session,
+/api/live/events, /api/live/end) und am Telefon per SIP (Webhook /api/live/sip). Die
+Werkzeuge laufen auch dabei hier im Server; das Gespräch landet in der Seitenleiste.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -76,6 +81,7 @@ from fastmcp import Client  # noqa: E402
 
 from factgrid_mcp.server import mcp as SERVER  # noqa: E402
 from mwoauth import MwOAuth, OAuthError  # noqa: E402  (chat/mwoauth.py)
+import live  # noqa: E402  (chat/live.py – Sprechen über GPT-Live, Browser und Telefon)
 
 SYSTEM = (ROOT / "CLAUDE.md").read_text(encoding="utf-8") if (ROOT / "CLAUDE.md").exists() else (
     "Du beantwortest Fragen zu FactGrid über die bereitgestellten Tools. Erst search_entities, "
@@ -517,7 +523,7 @@ SERVER_KEY_VARS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY",
 # UND wird serverseitig abgelehnt - eine unbekannte Modell-ID aus dem Browser wird
 # durch die Vorauswahl ersetzt.
 # ---------------------------------------------------------------------------
-CHAT_MODEL = os.environ.get("FACTGRID_CHAT_MODEL", "openai/gpt-5.6-luna").strip()
+CHAT_MODEL = os.environ.get("FACTGRID_CHAT_MODEL", "openai/gpt-6-luna").strip()
 CHAT_MODELS = [m.strip() for m in os.environ.get("FACTGRID_CHAT_MODELS", CHAT_MODEL).split(",") if m.strip()]
 if CHAT_MODEL not in CHAT_MODELS:
     CHAT_MODELS.insert(0, CHAT_MODEL)
@@ -642,12 +648,14 @@ USAGE_PATH = Path(os.environ.get("FACTGRID_CHAT_USAGE", str(ROOT / ".chat-usage.
 
 
 def record_usage(user: str, model: str, chat_id: str, usage: dict, steps: int,
-                 seconds: float, key_source: str, model_api: str = "") -> None:
+                 seconds: float, key_source: str, model_api: str = "",
+                 extra: dict | None = None) -> None:
     """Eine Zeile anhängen. Die Buchhaltung darf nie eine Antwort kaputtmachen: schlägt das
-    Schreiben fehl, steht das im Journal des Dienstes und sonst passiert nichts."""
+    Schreiben fehl, steht das im Journal des Dienstes und sonst passiert nichts. extra trägt
+    bei GPT-Live die abgerechnete Sprechdauer (voice_seconds), das Backend und den Weg."""
     line = {"ts": datetime.now().isoformat(timespec="seconds"), "user": user, "model": model,
             **{field: int(usage.get(field, 0)) for field in USAGE_FIELDS},
-            "steps": steps, "seconds": seconds, "chat": chat_id, "key": key_source}
+            "steps": steps, "seconds": seconds, "chat": chat_id, "key": key_source, **(extra or {})}
     # Was der Anbieter tatsächlich bedient hat - nur wenn es vom angefragten Namen abweicht
     # (OpenAI löst einen Alias in einen datierten Schnappschuss auf, OpenRouter kann umleiten).
     if model_api and model_api != model.split("/", 1)[-1]:
@@ -703,6 +711,7 @@ def _chat_path(user: str, chat_id: str) -> Path | None:
 def _chat_meta(chat: dict) -> dict:
     return {"id": chat["id"], "title": chat.get("title") or "", "created": chat.get("created", ""),
             "updated": chat.get("updated", ""), "model": chat.get("model", ""),
+            "voice": chat.get("voice", ""),            # "browser"/"sip": per GPT-Live geführt
             "count": sum(1 for m in chat.get("messages", []) if m.get("role") == "user")}
 
 
@@ -840,6 +849,18 @@ def shared_chat(token: str) -> tuple[str, dict] | None:
     return hit[0], chat
 
 
+async def mcp_call(name: str, args: dict) -> str:
+    """Ein MCP-Werkzeug aufrufen – für den Text-Chat wie für GPT-Live (chat/live.py). Fehler
+    gehen als Text ans Modell zurück, statt die Antwort abzubrechen."""
+    try:
+        res = await MCP_CLIENT.call_tool(name, args)
+        text = ("\n".join(getattr(b, "text", "") for b in res.content)
+                if hasattr(res, "content") else str(res))
+    except Exception as e:
+        text = f"FEHLER: {e}"
+    return text[:TOOL_RESULT_LIMIT]
+
+
 async def run_turn(backend, model: str, user: str, chat: dict, question: str):
     """Async-Generator über SSE-Events; hängt das Ergebnis an den Verlauf des Gesprächs an."""
     history = chat["messages"]
@@ -872,13 +893,7 @@ async def run_turn(backend, model: str, user: str, chat: dict, question: str):
         results = []
         for c in end["calls"]:
             yield {"type": "tool_call", "name": c["name"], "args": c["args"]}
-            try:
-                res = await MCP_CLIENT.call_tool(c["name"], c["args"])
-                text = ("\n".join(getattr(b, "text", "") for b in res.content)
-                        if hasattr(res, "content") else str(res))
-            except Exception as e:  # Tool-Fehler zurück ans Modell, nicht abbrechen
-                text = f"FEHLER: {e}"
-            text = text[:TOOL_RESULT_LIMIT]
+            text = await mcp_call(c["name"], c["args"])
             yield {"type": "tool_result", "name": c["name"], "text": text}
             log["calls"].append({"tool": c["name"], "args": c["args"], "result_head": text[:2000]})
             results.append({"id": c["id"], "name": c["name"], "content": text})
@@ -903,7 +918,10 @@ async def lifespan(app: FastAPI):
     async with Client(SERVER) as client:
         MCP_CLIENT = client
         MCP_TOOLS = await client.list_tools()
-        yield
+        try:
+            yield
+        finally:      # laufende Sprachsitzungen beenden, solange der MCP noch da ist
+            await _close_all_live()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -946,8 +964,10 @@ PENDING: dict[str, dict] = {}    # Anfrage-Token -> {secret, expires, next}
 # Ohne Anmeldung erreichbar. Dazu gehören die geteilten Gespräche: /s/<token> (die
 # Oberfläche) und /api/shared (der Inhalt) - nur lesend, das Weiterführen unter
 # /api/shared/continue verlangt wie alles andere eine Anmeldung.
+# /api/live/sip ist der Webhook für Telefonanrufe: OpenAI meldet sich nicht an, dafür ist
+# jede Zustellung signiert (OPENAI_WEBHOOK_SECRET) und wird im Handler geprüft.
 OPEN_PATHS = {"/", "/api/oauth/login", "/api/oauth/callback", "/api/me", "/favicon.ico",
-              "/api/shared"}
+              "/api/shared", "/api/live/sip"}
 OPEN_PREFIXES = ("/s/",)
 
 
@@ -1074,7 +1094,7 @@ async def models(request: Request):
     user = (_current_user(request) if OAUTH.enabled else "_offen") or ""
     infos = model_info(user) if user else [dict(m, has_key=False, key_source="") for m in model_info("")]
     return {"models": infos, "default": CHAT_MODEL,
-            "has_key": any(m["has_key"] for m in infos), "errors": {}}
+            "has_key": any(m["has_key"] for m in infos), "errors": {}, "live": live_info(user)}
 
 
 @app.get("/api/info")
@@ -1211,6 +1231,234 @@ async def chat(request: Request):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+# ---------------------------------------------------------------------------
+# Sprechen über GPT-Live (chat/live.py). Der Browser spricht per WebRTC direkt mit OpenAI;
+# dieser Server legt die Sitzung an (der Schlüssel bleibt hier), hängt sich als Sideband an,
+# führt die Werkzeuge aus und schreibt das Gespräch mit. Telefonanrufe kommen als Webhook und
+# laufen danach genauso. Ein Sprachgespräch ist immer ein eigenes Gespräch in der Seitenleiste
+# (chat["voice"]) – das Sprachmodell sieht keinen früheren Text-Verlauf.
+# ---------------------------------------------------------------------------
+PHONE_USER = "_telefon"        # Besitzer der Telefongespräche; kein MediaWiki-Name sieht so aus
+LIVE: dict[str, dict] = {}     # Live-Sitzungs-ID → {user, kind, chat, sideband, queue, task}
+_WEBHOOKS_SEEN: dict[str, float] = {}   # webhook-id → Eingang (OpenAI stellt bei Fehlern erneut zu)
+_BACKGROUND: set = set()                 # Aufgaben, die keiner abwartet (sonst räumt sie der GC weg)
+
+
+def live_info(user: str) -> dict:
+    """Für die Oberfläche: Sprechen anbieten? Braucht einen OpenAI-Schlüssel (Profil oder .env)."""
+    if not live.ENABLED:
+        return {"available": False, "why": "Sprechen ist abgeschaltet (FACTGRID_LIVE=0)."}
+    if not (user and key_for(user, "openai")[0]):
+        return {"available": False,
+                "why": "Zum Sprechen fehlt ein OpenAI-Schlüssel (im Profil oder OPENAI_API_KEY in .env)."}
+    return {"available": True, "model": live.LIVE_MODEL, "backend": live.BACKEND_MODEL,
+            "max_seconds": live.MAX_SECONDS}
+
+
+def sip_problem() -> str:
+    """Leer, wenn Telefonanrufe angenommen werden können, sonst der Grund."""
+    if not live.ENABLED:
+        return "FACTGRID_LIVE=0"
+    if not live.WEBHOOK_SECRET:
+        return "OPENAI_WEBHOOK_SECRET fehlt"
+    if not server_key("openai"):
+        return "OPENAI_API_KEY fehlt (der Schlüssel des Projekts, an das der SIP-Trunk geht)"
+    return ""
+
+
+def _live_config(phone: bool = False) -> dict:
+    return live.session_config(system=SYSTEM, tools=_tools_responses(tool_specs()),
+                               model=live.SIP_MODEL if phone else live.LIVE_MODEL,
+                               phone=phone, sip=phone)
+
+
+def _background(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BACKGROUND.add(task)
+    task.add_done_callback(_BACKGROUND.discard)
+    return task
+
+
+def _start_live(api_key: str, session_id: str, user: str, chat: dict, kind: str, key_source: str) -> None:
+    """Sideband zu einer laufenden Sitzung starten. Am Ende: Gespräch speichern, Verbrauch
+    notieren (Backend-Tokens wie im Text-Chat, dazu die abgerechnete Sprechdauer)."""
+    queue: asyncio.Queue = asyncio.Queue()
+    model = live.SIP_MODEL if kind == "sip" else live.LIVE_MODEL
+    sideband = live.Sideband(api_key, session_id, call_tool=mcp_call,
+                             transcript=live.Transcript(chat["messages"]),
+                             on_change=lambda: save_chat(user, chat), notify=queue.put_nowait,
+                             sip=(kind == "sip"))
+
+    async def runner():
+        t0 = time.time()
+        try:
+            await sideband.run()
+        except Exception as e:
+            sideband.errors.append(str(e)[:300])
+            queue.put_nowait({"type": "error", "message": f"Werkzeuge nicht verbunden: {str(e)[:300]}"})
+            print(f"GPT-Live {session_id}: {e}", file=sys.stderr)
+        finally:
+            save_chat(user, chat)
+            seconds = round(time.time() - t0, 1)
+            record_usage(user, f"openai/{model}", chat["id"], sideband.usage, sideband.steps, seconds,
+                         key_source, extra={"voice_seconds": round(sideband.voice_seconds, 1),
+                                            "backend": f"openai/{live.BACKEND_MODEL}", "transport": kind})
+            log = {"ts": datetime.now().isoformat(timespec="seconds"), "model": f"openai/{model}",
+                   "backend": f"openai/{live.BACKEND_MODEL}", "ui": f"live-{kind}", "session": session_id,
+                   "calls": [{"tool": c["name"], "args": c["args"]} for c in sideband.calls.values()],
+                   "seconds": seconds, "voice_seconds": sideband.voice_seconds,
+                   "reason": sideband.reason, "errors": sideband.errors[:20]}
+            try:
+                RUNS.mkdir(parents=True, exist_ok=True)
+                with open(RUNS / f"{datetime.now():%Y-%m-%d}.jsonl", "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(log, ensure_ascii=False, default=str) + "\n")
+            except OSError:
+                pass
+            queue.put_nowait({"type": "closed", "reason": sideband.reason, "chat": chat["id"],
+                              "voice_seconds": sideband.voice_seconds, "calls": sideband.tool_calls})
+            LIVE.pop(session_id, None)
+
+    LIVE[session_id] = {"user": user, "kind": kind, "chat": chat, "sideband": sideband, "queue": queue}
+    LIVE[session_id]["task"] = asyncio.create_task(runner())
+
+
+async def _end_live(entry: dict, timeout: float = 10.0) -> None:
+    """Sitzung beenden und abwarten, bis das Gespräch gespeichert ist."""
+    await entry["sideband"].close()
+    done, _ = await asyncio.wait([entry["task"]], timeout=timeout)
+    if not done:                       # kein session.closed gekommen - hart beenden (speichert trotzdem)
+        entry["task"].cancel()
+        await asyncio.wait([entry["task"]], timeout=2)
+
+
+async def _close_all_live() -> None:
+    entries = [e for e in LIVE.values() if e.get("task")]
+    if entries:
+        await asyncio.gather(*(_end_live(e, timeout=5) for e in entries), return_exceptions=True)
+
+
+@app.post("/api/live/session")
+async def live_session(request: Request):
+    """Browser: SDP-Angebot → Live-Sitzung bei OpenAI → SDP-Antwort. Danach läuft der Ton direkt
+    zwischen Browser und OpenAI, die Werkzeuge laufen hier im Sideband."""
+    user = _chat_user(request)
+    info = live_info(user)
+    if not info["available"]:
+        return JSONResponse({"error": info["why"]}, status_code=400)
+    body = await request.json()
+    sdp = str(body.get("sdp") or "")
+    if not sdp.startswith("v="):
+        return JSONResponse({"error": "Kein SDP-Angebot übergeben."}, status_code=400)
+    key, source = key_for(user, "openai")
+    chat = get_chat(user, str(body.get("session") or ""), create=True)
+    if chat is None or chat["messages"]:                 # immer ein eigenes Gespräch
+        chat = get_chat(user, str(uuid.uuid4()), create=True)
+    try:
+        session_id, answer = await live.create_webrtc(key, _live_config(), sdp)
+    except Exception as e:
+        return JSONResponse({"error": f"GPT-Live: {str(e)[:400]}"}, status_code=502)
+    chat["voice"], chat["model"] = "browser", f"openai/{live.LIVE_MODEL}"
+    _start_live(key, session_id, user, chat, "browser", source)
+    return {"sdp": answer, "id": session_id, "chat": chat["id"], "model": live.LIVE_MODEL,
+            "backend": live.BACKEND_MODEL, "max_seconds": live.MAX_SECONDS}
+
+
+@app.get("/api/live/events")
+async def live_events(request: Request, id: str = ""):
+    """Was das Sideband tut, für die Oberfläche: attached, tool_call, tool_result, error und zum
+    Schluss closed (erst nachdem das Gespräch gespeichert ist). Das Transkript selbst liest der
+    Browser aus seinem eigenen Datenkanal."""
+    entry = LIVE.get(id)
+    if entry is None or entry["user"] != _chat_user(request):
+        return JSONResponse({"error": "Keine laufende Sprachsitzung."}, status_code=404)
+    queue = entry["queue"]
+
+    async def sse():
+        while True:
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=20)
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"         # sonst schließt der Proxy die stille Verbindung nach 60 s
+                continue
+            yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+            if event.get("type") == "closed":
+                return
+
+    return StreamingResponse(sse(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/live/end")
+async def live_end(request: Request):
+    """Sprachsitzung beenden; kommt zurück, wenn das Gespräch gespeichert ist."""
+    body = await request.json()
+    entry = LIVE.get(str(body.get("id") or ""))
+    if entry is None or entry["user"] != _chat_user(request) or not entry.get("task"):
+        return {"ok": True, "running": False}
+    await _end_live(entry)
+    return {"ok": True, "chat": entry["chat"]["id"]}
+
+
+@app.post("/api/live/sip")
+async def live_sip(request: Request):
+    """Webhook für Telefonanrufe (live.transport.incoming). Ohne Anmeldung erreichbar, darum
+    zählt nur, was die Signatur trägt. Geantwortet wird sofort; angenommen oder abgelehnt
+    wird im Hintergrund, damit OpenAI nicht auf den Aufbau warten muss und neu zustellt."""
+    problem = sip_problem()
+    if problem:
+        return JSONResponse({"error": f"Telefon nicht eingerichtet: {problem}"}, status_code=404)
+    raw = await request.body()
+    try:
+        event = live.verify_webhook(raw, request.headers)
+    except Exception:
+        return JSONResponse({"error": "Signatur ungültig."}, status_code=400)
+    now = time.time()
+    for wid in [w for w, t in _WEBHOOKS_SEEN.items() if t < now - 3600]:
+        _WEBHOOKS_SEEN.pop(wid, None)
+    wid = request.headers.get("webhook-id", "")
+    if wid in _WEBHOOKS_SEEN:
+        return {"ok": True, "duplicate": True}
+    _WEBHOOKS_SEEN[wid] = now
+    kind, data = event.get("type"), event.get("data") or {}
+    # live.call.incoming ist der alte Name (ohne data.type) und kommt während der Umstellung noch.
+    if kind not in ("live.transport.incoming", "live.call.incoming") or data.get("type", "sip") != "sip":
+        return {"ok": True, "ignored": kind}
+    session_id = str(data.get("session_id") or data.get("call_id") or "")
+    caller = live.caller_number(live.sip_header(data.get("sip_headers"), "From"))
+    key = server_key("openai")
+    if not live.caller_allowed(caller):
+        _background(_reject_call(key, session_id, 403, f"Nummer {caller or '(unterdrückt)'} nicht freigegeben"))
+        return {"ok": True, "action": "reject"}
+    if sum(1 for e in LIVE.values() if e["kind"] == "sip") >= live.SIP_MAX_CALLS:
+        _background(_reject_call(key, session_id, 486, "alle Leitungen belegt"))
+        return {"ok": True, "action": "busy"}
+    LIVE[session_id] = {"user": PHONE_USER, "kind": "sip"}     # Leitung reservieren, bis angenommen ist
+    _background(_answer_call(key, session_id, caller))
+    return {"ok": True, "action": "accept"}
+
+
+async def _reject_call(key: str, session_id: str, status: int, why: str) -> None:
+    print(f"GPT-Live Anruf {session_id} abgelehnt ({status}): {why}", file=sys.stderr)
+    try:
+        await live.reject_sip(key, session_id, status)
+    except Exception as e:
+        print(f"GPT-Live Anruf {session_id}: Ablehnen fehlgeschlagen: {e}", file=sys.stderr)
+
+
+async def _answer_call(key: str, session_id: str, caller: str) -> None:
+    """Anruf annehmen und wie eine Browser-Sitzung begleiten. Das Gespräch gehört PHONE_USER;
+    die Nummer steht nur in der Gesprächsdatei, nicht in der Buchhaltung."""
+    chat = get_chat(PHONE_USER, str(uuid.uuid4()), create=True)
+    chat.update(voice="sip", model=f"openai/{live.SIP_MODEL}", caller=caller)
+    try:
+        await live.accept_sip(key, session_id, _live_config(phone=True))
+    except Exception as e:
+        LIVE.pop(session_id, None)
+        print(f"GPT-Live Anruf {session_id}: Annehmen fehlgeschlagen: {e}", file=sys.stderr)
+        return
+    _start_live(key, session_id, PHONE_USER, chat, "sip", "server")
+
+
 def _provider_arg(value) -> str | None:
     """Anbieter aus Query/Body; nur freigeschaltete Anbieter, Default ist der der Vorauswahl."""
     p = str(value or "").strip() or CHAT_PROVIDER
@@ -1284,6 +1532,11 @@ def main() -> None:
                  f"FACTGRID_CHAT_HOST=127.0.0.1 setzen.")
     print(f"FactGrid-Chat: http://{host}:{port}  (Modelle: {', '.join(CHAT_MODELS)}, Vorauswahl: {CHAT_MODEL}, "
           f"Anmeldung: {'FactGrid-OAuth über ' + OAUTH.wiki if OAUTH.enabled else 'KEINE - offen!'})")
+    if live.ENABLED:
+        print(f"  Sprechen: GPT-Live {live.LIVE_MODEL} → Backend {live.BACKEND_MODEL} (OpenAI-Schlüssel aus "
+              f"Profil oder .env, höchstens {live.MAX_SECONDS // 60} min); Telefon: "
+              + (sip_problem() and f"aus ({sip_problem()})" or
+                 f"an, Webhook /api/live/sip, Freigabe {live.SIP_ALLOW!r}, {live.SIP_MAX_CALLS} Leitung(en)"))
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 

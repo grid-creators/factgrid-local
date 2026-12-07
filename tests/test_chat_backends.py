@@ -29,8 +29,8 @@ os.environ.update({
     "FACTGRID_CHAT_PROFILES": os.path.join(_TMP, "profiles.json"),
     "FACTGRID_CHAT_HISTORY": os.path.join(_TMP, "history"),
     "FACTGRID_OAUTH_KEY": "", "FACTGRID_OAUTH_SECRET": "",     # ohne Consumer: offen
-    "FACTGRID_CHAT_MODEL": "openai/gpt-5.6-luna",
-    "FACTGRID_CHAT_MODELS": "openai/gpt-5.6-luna, deepseek/deepseek-flash",
+    "FACTGRID_CHAT_MODEL": "openai/gpt-6-luna",
+    "FACTGRID_CHAT_MODELS": "openai/gpt-6-luna, deepseek/deepseek-flash",
     "OPENAI_API_KEY": "", "DEEPSEEK_API_KEY": "sk-server-test", "ANTHROPIC_API_KEY": "",
     "OPENROUTER_API_KEY": "", "MW_DB_PASSWORD": "",
 })
@@ -39,7 +39,7 @@ import server  # noqa: E402  (chat/server.py)
 
 
 def test_models_and_providers():
-    assert server.CHAT_MODELS == ["openai/gpt-5.6-luna", "deepseek/deepseek-flash"]
+    assert server.CHAT_MODELS == ["openai/gpt-6-luna", "deepseek/deepseek-flash"]
     assert server.CHAT_PROVIDERS == ["openai", "deepseek"]
     assert server.split_model("deepseek/deepseek-flash") == ("deepseek", "deepseek-flash")
     assert server.provider_label("deepseek") == "DeepSeek (Cloud)"
@@ -155,15 +155,15 @@ def test_api_models_and_keys_endpoints():
     from fastapi.testclient import TestClient
     with TestClient(server.app) as c:
         data = c.get("/api/models").json()
-        assert [m["id"] for m in data["models"]] == server.CHAT_MODELS and data["default"] == "openai/gpt-5.6-luna"
+        assert [m["id"] for m in data["models"]] == server.CHAT_MODELS and data["default"] == "openai/gpt-6-luna"
         assert data["models"][1]["has_key"] is True and data["has_key"] is True
         k = c.get("/api/keys", params={"provider": "deepseek"}).json()
         assert k["server_key"] is True and k["has_key"] is False and k["key_var"] == "DEEPSEEK_API_KEY"
         assert c.get("/api/keys", params={"provider": "anthropic"}).status_code == 400
         me = c.get("/api/me").json()
-        assert me["has_key"] is True and me["model"] == "openai/gpt-5.6-luna"
+        assert me["has_key"] is True and me["model"] == "openai/gpt-6-luna"
         # Chat mit Modell ohne Schlüssel: klare Fehlermeldung als SSE-Event
-        r = c.post("/api/chat", json={"session": "t", "model": "openai/gpt-5.6-luna", "message": "hi"})
+        r = c.post("/api/chat", json={"session": "t", "model": "openai/gpt-6-luna", "message": "hi"})
         assert '"type": "error"' in r.text and "OPENAI_API_KEY" in r.text, r.text[:300]
         # unbekanntes Modell fällt auf die Vorauswahl zurück (ebenfalls ohne Schlüssel → Fehler)
         r = c.post("/api/chat", json={"session": "t", "model": "anthropic/claude-opus-5", "message": "hi"})
@@ -234,7 +234,7 @@ def test_api_chats_endpoints():
         h = c.get("/api/history", params={"session": "abc-123"}).json()
         assert h["title"] == "Wie viele Menschen?" and [m["role"] for m in h["history"]] == ["user", "assistant"]
         # Fehlgeschlagener Chat-Aufruf (kein Schlüssel) legt kein Gespräch an
-        r = c.post("/api/chat", json={"session": "neu-1", "model": "openai/gpt-5.6-luna", "message": "hi"})
+        r = c.post("/api/chat", json={"session": "neu-1", "model": "openai/gpt-6-luna", "message": "hi"})
         assert '"type": "error"' in r.text
         assert [x["id"] for x in c.get("/api/chats").json()["chats"]] == ["abc-123"]
         r = c.post("/api/chat", json={"session": "../x", "model": "deepseek/deepseek-flash", "message": "hi"})

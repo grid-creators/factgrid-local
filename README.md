@@ -244,7 +244,7 @@ zurückkommt – es wandert deshalb als Feld `reasoning` in den neutralen Verlau
 DeepSeek-Request wieder eingesetzt (andere Anbieter ignorieren das Feld).
 
 **Freigeschaltet** sind nur die Modelle aus `FACTGRID_CHAT_MODELS` (Komma-Liste `anbieter/modell`, etwa
-`openai/gpt-5.6-luna,deepseek/deepseek-flash`), Vorauswahl ist `FACTGRID_CHAT_MODEL`; eine andere Modell-ID aus
+`openai/gpt-6-luna,deepseek/deepseek-flash`), Vorauswahl ist `FACTGRID_CHAT_MODEL`; eine andere Modell-ID aus
 dem Browser wird serverseitig durch die Vorauswahl ersetzt. Den Schlüssel eines Anbieters nimmt der Server
 zuerst aus dem Benutzerprofil (Dialog „Schlüssel“, `.chat-profiles.json`) und sonst aus `.env`
 (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, …) – so kann ein Anbieter für alle Angemeldeten über einen zentralen
@@ -285,6 +285,16 @@ Nicht OAuth 2.0, obwohl die Erweiterung es könnte: FactGrids Token-Endpunkt
 readable` – ohne hinterlegten RSA-Schlüssel stellt das Wiki keine OAuth-2.0-Token aus. Der 1.0a-Weg läuft
 dort; er kommt ohne diesen Schlüssel aus, weil alles mit dem Consumer-Geheimnis signiert wird (HMAC-SHA1,
 RFC 5849 – SHA-1 ist hier Protokoll, keine Wahl).
+
+**Jede Anfrage nennt sich.** Vor FactGrid steht `mod_repudiator`, ein Apache-Modul, das jeder Anfrage
+einen Ruf gibt (Antwort-Header `x-reputation`) und schlecht beleumundete auf `/rep-pow-challenge`
+umleitet – eine HTML-Seite, die eine Rechenaufgabe in JavaScript löst. Ein HTTP-Client löst sie nicht; er
+bekommt statt der OAuth-Antwort die Seite, und die Anmeldung scheitert mit einer Meldung, die mit
+`<!doctype html>` anfängt. Den Ausschlag gibt der Benutzeragent: `python-httpx/…` (die Vorgabe von httpx)
+kostet 200 Punkte, ein vorgetäuschter Browser-Name 100 – ein Name, der das Werkzeug nennt, kostet nichts.
+`chat/mwoauth.py` schickt darum `UA` mit (wie `scripts/fetch_dump.py` beim Dump), was ohnehin die
+User-Agent-Richtlinie von MediaWiki verlangt. Kommt trotzdem HTML zurück, sagt die Meldung das jetzt in
+einem Satz, statt die ersten 300 Zeichen Stylesheet zu zeigen.
 
 **Einrichten.** Consumer unter `Special:OAuthConsumerRegistration/propose` anlegen: als Rückruf-Adresse
 `<öffentliche Adresse>/api/oauth/callback` eintragen, „Grundrechte“ genügen als Recht. Nach der Freigabe
@@ -369,6 +379,71 @@ des Gesprächs macht den Link tot. Geschrieben wird nie im Original: „Weiterf�
 (`POST /api/shared/continue`, nur angemeldet) legt eine Kopie mit neuer ID und eigenem Link an, die der
 Angemeldete als eigenes Gespräch fortsetzt – zwei Leute können denselben Link unabhängig voneinander
 weiterspinnen, das Original bleibt, wie es war.
+
+### 3.6a Sprechen und Telefon – GPT-Live (`chat/live.py`)
+
+Neben dem Eingabefeld steht ein Knopf **„🎙 Sprechen“**, für alle Angemeldeten mit einem OpenAI-Schlüssel
+(Profil oder `OPENAI_API_KEY`). Dahinter steckt [GPT-Live](https://developers.openai.com/api/docs/guides/live)
+– nicht die ältere Realtime-API: eigene Endpunkte (`/v1/live/sessions`), eigenes Ereignismodell. Ein
+**Sprachmodell** (`FACTGRID_LIVE_MODEL`, Vorgabe `gpt-live-1.1`) hört zu und spricht; für alles, was
+Daten braucht, **delegiert** es an ein **Backend-Modell** über die Responses-API
+(`FACTGRID_LIVE_BACKEND`, Vorgabe `gpt-6-luna`) mit denselben MCP-Werkzeugen und derselben `CLAUDE.md`
+wie der Text-Chat, ergänzt um Regeln fürs Vorlesen (keine Tabellen und IDs, lange Listen kürzen). Die
+Anweisung des Sprachmodells folgt dem Aufbau, den OpenAI für GPT-Live empfiehlt (Backchannel,
+Interruption, Delegation mit „Delegate to the backend when / Do not delegate when“); es soll nichts aus
+eigenem Wissen über FactGrid behaupten.
+
+**Ablauf im Browser.** Der Browser erzeugt ein WebRTC-Angebot (Mikrofon + Datenkanal `oai-events`) und
+schickt es an `POST /api/live/session`. Der Server legt damit die Sitzung bei OpenAI an
+(`POST /v1/live/sessions`, `transport.type = webrtc`) und gibt die SDP-Antwort zurück; der **Ton läuft
+danach direkt zwischen Browser und OpenAI**, der Schlüssel verlässt den Server nie. Gleichzeitig hängt
+sich der Server als **Sideband** an die Sitzung (`wss://api.openai.com/v1/live/sessions/{id}/attach`):
+Funktionsaufrufe des Backends kommen dort als `response.output_item.done` in `response.event`-Umschlägen
+an, der Server führt sie über den In-Process-MCP aus, schickt die Ergebnisse als
+`response.item.create` (`function_call_output`) zurück und setzt das Backend mit `response.create`
+fort. Beim Anhängen wiederholt OpenAI die letzten drei Sekunden – Ereignisse werden deshalb nach
+`event_id`, Aufrufe nach `call_id` und Backend-Antworten nach ihrer ID nur einmal verarbeitet. Die
+Oberfläche zeigt das Transkript aus ihrem Datenkanal (`session.input_transcript.delta`,
+`session.output_transcript.delta`) und die Tool-Aufrufe samt Ergebnissen aus `GET /api/live/events`
+(SSE, mit Ping alle 20 s); „Beenden“ ruft `POST /api/live/end` und kommt zurück, wenn das Gespräch
+gespeichert ist. Nötig sind HTTPS (oder 127.0.0.1) und eine Mikrofon-Freigabe im Browser.
+
+**Mitschrift.** Ein Sprachgespräch ist immer ein **eigenes Gespräch in der Seitenleiste** (🎙 vor dem
+Titel): Gesagtes wird zu Benutzer- und Assistenten-Nachrichten im neutralen Format (Feld `voice`), die
+Funktionsaufrufe zu Tool-Aufrufen mit Ergebnis. Teilen und Weiterführen gehen wie bei jedem
+Gespräch, auch im Text mit einem anderen Modell. Transkript-Häppchen haben bei GPT-Live weder Item-ID
+noch Ende-Ereignis; ein Sprecherwechsel schließt deshalb den vorigen Beitrag ab, und eine Begrüßung
+vor der ersten Frage wird nicht gespeichert (ein Verlauf, der mit dem Assistenten beginnt, wäre für
+manche Anbieter ungültig). Das Sprachmodell sieht keinen früheren Text-Verlauf.
+
+**Telefon (SIP).** Eingehende Anrufe gehen über einen SIP-Trunk (Twilio, Telnyx, Bandwidth …), der auf
+`sip:<proj_…>@sip.api.openai.com;transport=tls` zeigt (EU: `sip-eu.api.openai.com`; TLS auf 5061 und
+SRTP, s. OpenAI-Doku). OpenAI meldet jeden Anruf per Webhook `live.transport.incoming` an
+`POST /api/live/sip` – angelegt unter *Settings → Project → Webhooks*, das Geheimnis kommt nach
+`OPENAI_WEBHOOK_SECRET`. Der Pfad ist ohne Anmeldung erreichbar; es zählt nur die Signatur
+(`webhook-id/-timestamp/-signature`, höchstens 5 Minuten alt, geprüft mit dem OpenAI-SDK), wiederholte
+Zustellungen werden an der `webhook-id` erkannt. Der Server antwortet sofort und nimmt im Hintergrund an
+(`POST /v1/live/sessions/{id}/accept` mit derselben Sitzung, Anweisung fürs Telefon) oder lehnt ab:
+`403`, wenn die Nummer nicht in `FACTGRID_SIP_ALLOW` steht, `486` (besetzt), wenn schon
+`FACTGRID_SIP_MAX_CALLS` Gespräche laufen. Danach begleitet ihn dasselbe Sideband wie im Browser.
+Angenommen wird mit `OPENAI_API_KEY` – das muss ein Schlüssel **desselben Projekts** sein, dessen ID im
+SIP-URI steht. Telefongespräche gehören dem Konto `_telefon` (kein MediaWiki-Name kann so heißen), die
+Anrufernummer steht in der Gesprächsdatei (`caller`), nicht in der Buchhaltung. Die Nummer im
+`From`-Header kommt vom Trunk und ist **nicht fälschungssicher**: die Freigabe bremst Kosten, sie ist
+kein Ausweis.
+
+**Kosten und Grenzen.** OpenAI rechnet die Sprechdauer je Sekunde ab (auch Schweigen und Warten auf das
+Backend), die Tokens des Backends kommen dazu. Je Sitzung steht eine Zeile in `.chat-usage.jsonl`: als
+`model` das Sprachmodell, die Tokens des Backends, dazu `voice_seconds` (letzter Stand aus
+`session.usage.updated`/`session.closed` – Stände, keine Zuwächse), `backend` und `transport`
+(`browser`/`sip`); `make usage` zeigt die Sprechminuten als eigene Spalte. Nach
+`FACTGRID_LIVE_MAX_MINUTES` (Vorgabe 20) beendet der Server jede Sitzung, am Telefon durch Auflegen.
+Ein Neustart des Dienstes beendet laufende Sitzungen (und speichert sie vorher).
+
+**Probelauf.** `make live-check` öffnet einmal genau die Sitzung, die der Chat baut (alle Werkzeuge,
+`CLAUDE.md`, Backend), über die WebSocket-Schnittstelle, wartet auf `session.started` und auf verspätete
+Prüffehler wie `responses_validation_failed` und schließt wieder – ein paar Sekunden Sprechzeit.
+`ARGS="--sip"` prüft die Telefon-Sitzung, `ARGS="--user NAME"` nimmt den Schlüssel aus einem Profil.
 
 ### 3.7 MediaWiki-Datenbank – Bearbeitungsgeschichte (`scripts/mw_load.py`, `mcp/factgrid_mcp/mwdb.py`)
 
@@ -618,13 +693,14 @@ factgrid-local/
 ├── scripts/mw_load.py      MediaWiki-SQL-Dump → MariaDB (Allowlist, Bereinigung, Views, Lesebenutzer)
 ├── mcp/                    factgrid-mcp (FastMCP, 10 Tools): server.py, qlever.py, labelservice.py, prefixes.py, mwdb.py
 ├── agent/mini_agent.py     Tool-Loop ohne Claude Code (OpenRouter/Anthropic)
-├── chat/                   Web-Chatbot mit Modellauswahl (server.py, index.html)
+├── chat/                   Web-Chatbot mit Modellauswahl (server.py, index.html), Sprechen/Telefon (live.py)
 ├── scripts/weekly_briefing.py  Wochenbriefing an die Community-Liste (freitags 08:00 Ortszeit)
 ├── scripts/chat_usage.py   Token-Verbrauch des Web-Chats auszählen (make usage)
+├── scripts/live_check.py   Probelauf GPT-Live gegen die echte API (make live-check)
 ├── eval/                   questions.jsonl, run_eval.py, runs/
 ├── ops/                    systemd-Units: täglicher QLever-Refresh (02:00), Chat-Dienst, täglicher SQL-Dump-Import (06:00)
 ├── tests/                  test_wb2rdf.py, test_mcp.py, test_mwdb.py, test_chat_backends.py,
-│                           test_oauth.py, test_usage.py, test_briefing.py, mock_sparql.py
+│                           test_live.py, test_oauth.py, test_usage.py, test_briefing.py, mock_sparql.py
 └── LICENSE                 MIT
 ```
 

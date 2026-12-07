@@ -9,6 +9,7 @@
 #   make mcp        MCP-Server im HTTP-Modus (für Open WebUI); Claude Code nutzt .mcp.json (stdio)
 #   make chat       Web-Chatbot mit Modellauswahl (Anthropic/OpenAI) auf Port 8177
 #   make usage      Token-Verbrauch des Web-Chats je Benutzer (ARGS="--by user+model --since 2026-09")
+#   make live-check Probelauf GPT-Live: nimmt OpenAI die Sprach-Sitzung des Chats an? (ARGS="--sip")
 #   make test       Unit-/Integrationstests ohne QLever (rdflib-Mock)
 #   make smoke      Referenzabfragen gegen den laufenden QLever
 #   make agent      Plan B: leichtgewichtiger Agent auf der Kommandozeile (OpenRouter/Anthropic)
@@ -32,7 +33,7 @@ QLEVER     ?= qlever        # pipx install qlever
 # harte Grenze des QLever-Containers (Host hat 15 GB)
 CONTAINER_MEMORY ?= 11g
 
-.PHONY: fetch convert index start stop status ui refresh mcp chat usage test smoke agent briefing \
+.PHONY: fetch convert index start stop status ui refresh mcp chat usage live-check test smoke agent briefing \
         briefing-send mwdb mwdb-list clean
 
 fetch:
@@ -99,12 +100,18 @@ chat:
 usage:
 	$(PY) scripts/chat_usage.py $(ARGS)
 
+# Sprechen (GPT-Live): einmal die echte Sitzung des Chats aufmachen und wieder schließen.
+# Kostet ein paar Sekunden Sprechzeit auf dem Schlüssel aus .env (oder ARGS="--user NAME").
+live-check:
+	cd mcp && uv run --all-extras python ../scripts/live_check.py $(ARGS)
+
 test:
 	cd mcp && uv sync --all-extras >/dev/null
 	cd mcp && uv run --all-extras python ../tests/test_wb2rdf.py
 	cd mcp && uv run --all-extras python ../tests/test_mcp.py
 	cd mcp && uv run --all-extras python ../tests/test_mwdb.py
 	cd mcp && uv run --all-extras python ../tests/test_chat_backends.py
+	cd mcp && uv run --all-extras python ../tests/test_live.py
 	cd mcp && uv run --all-extras python ../tests/test_oauth.py
 	cd mcp && uv run --all-extras python ../tests/test_usage.py
 	cd mcp && uv run --all-extras python ../tests/test_briefing.py

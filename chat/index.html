@@ -205,6 +205,14 @@
     background: var(--panel); color: var(--muted);
   }
   button.dl:hover { color: var(--accent); }
+  /* Sprechen (GPT-Live): Knopf, laufende Sitzung, Kennzeichen gesprochener Beiträge */
+  #talk { white-space: nowrap; }
+  #talk.on { background: var(--err); border-color: var(--err); color: #fff; }
+  #talk.on::before { content: "● "; animation: blink 1.2s steps(1) infinite; }
+  body.live textarea, body.live #send { opacity: .55; pointer-events: none; }
+  .msg.voice::before { content: "🎙 "; opacity: .6; }
+  #livestate { max-width: 860px; margin: 6px auto 0; color: var(--muted); font-size: 12.5px; }
+  #livestate:empty { display: none; }
   @keyframes blink { 50% { opacity: 0; } }
 </style>
 </head>
@@ -282,7 +290,9 @@
         <textarea id="q" placeholder="Frage an FactGrid … (Enter sendet, Shift+Enter = Zeilenumbruch)"></textarea>
         <button id="send">Senden</button>
         <button id="stop" hidden title="Laufende Antwort abbrechen">Stopp</button>
+        <button id="talk" hidden title="Mit FactGrid sprechen (GPT-Live) – Mikrofon nötig">🎙 Sprechen</button>
       </div>
+      <div id="livestate"></div>
       <div id="sharedfoot">
         <span class="hint">Geteiltes Gespräch – nur zum Lesen.</span>
         <button id="continuebtn" title="Als eigenes Gespräch mit eigenem Link fortsetzen">Weiterführen</button>
@@ -609,6 +619,11 @@ async function loadModels() {
   try {
     const data = await (await fetch("/api/models")).json();
     MODELS = data.models || [];
+    LIVE_INFO = data.live || {};
+    $("talk").hidden = !LIVE_INFO.available;
+    $("talk").title = LIVE_INFO.available
+      ? `Mit FactGrid sprechen – ${LIVE_INFO.model}, recherchiert mit ${LIVE_INFO.backend} (Mikrofon nötig)`
+      : (LIVE_INFO.why || "");
     const sel = $("model");
     sel.innerHTML = "";
     for (const m of MODELS) {
@@ -658,10 +673,10 @@ function renderMessages(hist) {
   const pending = [];
   for (const m of hist) {
     if (m.role === "user") {
-      addUser(m.content);
+      addUser(m.content).classList.toggle("voice", !!m.voice);
     } else if (m.role === "assistant") {
       // Text zuerst, dann die Tool-Aufrufe – so, wie es beim Streamen entstanden ist
-      if ((m.content || "").trim()) decorate(add("assistant", render(m.content)));
+      if ((m.content || "").trim()) decorate(add("assistant" + (m.voice ? " voice" : ""), render(m.content)));
       for (const c of m.tool_calls || []) pending.push(addTool(c.name, c.args));
     } else if (m.role === "tool") {
       fillTool(pending.shift(), m.content);
@@ -706,7 +721,7 @@ function renderChats() {
     row.className = "chat" + (c.id === session ? " active" : "");
     row.innerHTML = '<span class="t"></span><span class="d"></span>' +
                     '<button class="del" title="Gespräch löschen" aria-label="Gespräch löschen">×</button>';
-    row.querySelector(".t").textContent = c.title || "(ohne Titel)";
+    row.querySelector(".t").textContent = (c.voice ? "🎙 " : "") + (c.title || "(ohne Titel)");
     row.title = (c.title || "") + (c.count ? ` · ${c.count} Frage${c.count === 1 ? "" : "n"}` : "");
     row.querySelector(".d").textContent = fmtDate(c.updated);
     row.onclick = () => openChat(c.id);
@@ -715,7 +730,7 @@ function renderChats() {
   }
 }
 async function openChat(id) {
-  if (busy) return;                              // erst die laufende Antwort abwarten oder stoppen
+  if (busy || LIVE) return;                              // erst die laufende Antwort abwarten oder stoppen
   if (id !== session) {
     session = id;
     localStorage.setItem(SESSION_KEY, session);
@@ -727,7 +742,7 @@ async function openChat(id) {
   $("q").focus();
 }
 function newChat() {
-  if (busy) return;
+  if (busy || LIVE) return;
   session = crypto.randomUUID();                 // auf dem Server entsteht das Gespräch erst mit der ersten Frage
   localStorage.setItem(SESSION_KEY, session);
   $("loginner").innerHTML = "";
@@ -739,7 +754,7 @@ function newChat() {
 // Löschen in zwei Klicks: erst wird aus dem × ein „löschen?“, ein zweiter Klick darauf löscht;
 // ein Klick woanders (oder das nächste Neuzeichnen der Liste) setzt zurück.
 async function removeChat(c, btn) {
-  if (busy && c.id === session) return;
+  if ((busy || LIVE) && c.id === session) return;
   if (!btn.classList.contains("confirm")) {
     btn.classList.add("confirm");
     btn.textContent = "löschen?";
@@ -771,7 +786,7 @@ function setBusy(on) {
 
 async function send() {
   const q = $("q").value.trim();
-  if (!q || busy) return;
+  if (!q || busy || LIVE) return;
   $("q").value = "";
   setBusy(true);
   document.querySelector(".msg.intro")?.remove();
@@ -837,6 +852,199 @@ $("stop").onclick = () => controller && controller.abort();
 $("q").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
+// --- Sprechen (GPT-Live) --------------------------------------------------
+// Der Ton läuft per WebRTC direkt zwischen Browser und OpenAI. Der Server legt die Sitzung an
+// (der Schlüssel bleibt dort), führt die Werkzeuge aus und speichert das Gespräch. Hier kommt
+// das Transkript aus dem Datenkanal, Tool-Aufrufe und -Ergebnisse aus /api/live/events.
+let LIVE = null, LIVE_INFO = {};
+
+function liveState(text) { $("livestate").textContent = text || ""; }
+function fmtClock(s) { return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`; }
+
+function iceGathered(pc) {
+  return new Promise(res => {
+    if (pc.iceGatheringState === "complete") return res();
+    const t = setTimeout(res, 3000);            // mit dem, was bis dahin da ist
+    pc.addEventListener("icegatheringstatechange", () => {
+      if (pc.iceGatheringState === "complete") { clearTimeout(t); res(); }
+    });
+  });
+}
+
+// Transkript-Häppchen haben kein Ende-Ereignis: ein Sprecherwechsel beginnt eine neue Blase.
+function liveText(role, delta) {
+  if (!LIVE || !delta) return;
+  if (LIVE.role !== role || !LIVE.bubble) {
+    if (LIVE.bubble) LIVE.bubble.classList.remove("cursor");
+    LIVE.role = role;
+    LIVE.text = "";
+    LIVE.bubble = role === "user" ? addUser("") : add("assistant cursor", "");
+    LIVE.bubble.classList.add("voice");
+  }
+  LIVE.text += delta;
+  LIVE.bubble.innerHTML = role === "user" ? esc(LIVE.text) : render(LIVE.text);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+function liveDataEvent(ev) {
+  if (ev.type === "session.input_transcript.delta") liveText("user", ev.delta);
+  else if (ev.type === "session.output_transcript.delta") liveText("assistant", ev.delta);
+  else if (ev.type === "session.started") liveState("Verbunden – sprich einfach los.");
+  else if (ev.type === "session.closed" && LIVE) {
+    // Erst das "closed" des Servers abwarten - danach ist das Gespräch gespeichert.
+    const L = LIVE;
+    liveState("Beende …");
+    setTimeout(() => { if (LIVE === L) finishLive(null); }, 6000);
+  }
+  // Fehler meldet auch der Server (/api/live/events) - nur zeigen, wenn der nicht verbunden ist.
+  else if (ev.type === "error" && ev.error && LIVE && !LIVE.sse)
+    add("error", esc("GPT-Live: " + (ev.error.message || ev.error.code || "Fehler")));
+}
+
+async function liveServerEvents(id) {
+  try {
+    const resp = await fetch("/api/live/events?id=" + encodeURIComponent(id));
+    if (!resp.ok) return;
+    if (LIVE && LIVE.id === id) LIVE.sse = true;
+    const reader = resp.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const frame = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        if (!frame.startsWith("data: ")) continue;
+        const ev = JSON.parse(frame.slice(6));
+        if (!LIVE || LIVE.id !== id) { if (ev.type === "closed") return; continue; }
+        if (ev.type === "tool_call") {
+          if (LIVE.bubble) LIVE.bubble.classList.remove("cursor");
+          LIVE.bubble = null;                          // die Antwort geht nach dem Werkzeug weiter
+          LIVE.tools[ev.id] = addTool(ev.name, ev.args);
+        } else if (ev.type === "tool_result") {
+          fillTool(LIVE.tools[ev.id], ev.text);
+        } else if (ev.type === "error") {
+          add("error", esc(ev.message));
+        } else if (ev.type === "closed") {
+          finishLive(ev);
+          return;
+        }
+      }
+    }
+  } catch (e) { /* die Sitzung läuft auch ohne diese Anzeige */ }
+}
+
+async function startLive() {
+  if (busy || LIVE) return;
+  if (!navigator.mediaDevices || !window.RTCPeerConnection) {
+    add("error", "Dieser Browser kann hier kein Mikrofon benutzen (nötig: HTTPS und WebRTC).");
+    return;
+  }
+  const L = LIVE = { tools: {}, role: "", bubble: null, text: "", started: 0, timer: null };
+  $("talk").disabled = true;
+  liveState("Mikrofon …");
+  try {
+    L.mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+    L.pc = new RTCPeerConnection();
+    L.audio = new Audio();
+    L.audio.autoplay = true;
+    L.pc.ontrack = e => { L.audio.srcObject = e.streams[0]; };
+    L.mic.getTracks().forEach(t => L.pc.addTrack(t, L.mic));
+    L.dc = L.pc.createDataChannel("oai-events");     // vor dem Angebot anlegen
+    L.dc.onmessage = e => { try { liveDataEvent(JSON.parse(e.data)); } catch (err) { /* kein JSON */ } };
+    L.pc.onconnectionstatechange = () => {
+      if (["failed", "closed"].includes(L.pc.connectionState) && LIVE === L) stopLive();
+    };
+    await L.pc.setLocalDescription(await L.pc.createOffer());
+    await iceGathered(L.pc);
+    liveState("Verbinde …");
+    const r = await fetch("/api/live/session", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sdp: L.pc.localDescription.sdp, session }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+    if (LIVE !== L) return;                          // inzwischen abgebrochen
+    L.id = d.id;
+    if (d.chat !== session) {                        // Sprachgespräche sind eigene Gespräche
+      session = d.chat;
+      localStorage.setItem(SESSION_KEY, session);
+      $("loginner").innerHTML = "";
+    }
+    document.querySelector(".msg.intro")?.remove();
+    await L.pc.setRemoteDescription({ type: "answer", sdp: d.sdp });
+    liveServerEvents(d.id);
+    document.body.classList.add("live");
+    $("talk").classList.add("on");
+    $("talk").disabled = false;
+    L.started = Date.now();
+    const max = d.max_seconds || 0;
+    L.timer = setInterval(() => {
+      const s = (Date.now() - L.started) / 1000;
+      $("talk").textContent = "Beenden " + fmtClock(s);
+      if (max && s > max + 15) stopLive();          // der Server beendet schon bei max
+    }, 500);
+    $("talk").textContent = "Beenden 0:00";
+    liveState(`Verbunden mit ${d.model} – sprich einfach los.`);
+  } catch (e) {
+    add("error", "Sprechen nicht möglich: " + esc(e.message || String(e)));
+    cleanupLive(L);
+    LIVE = null;
+    resetTalk();
+  }
+}
+
+function resetTalk() {
+  document.body.classList.remove("live");
+  $("talk").classList.remove("on");
+  $("talk").disabled = false;
+  $("talk").textContent = "🎙 Sprechen";
+}
+
+function cleanupLive(L) {
+  clearInterval(L.timer);
+  try { L.dc && L.dc.readyState === "open" && L.dc.send(JSON.stringify({ type: "session.close" })); } catch (e) { /* egal */ }
+  try { L.mic && L.mic.getTracks().forEach(t => t.stop()); } catch (e) { /* egal */ }
+  try { L.pc && L.pc.close(); } catch (e) { /* egal */ }
+  if (L.audio) L.audio.srcObject = null;
+}
+
+// Vom Knopf: beenden und abwarten, bis der Server das Gespräch gespeichert hat.
+async function stopLive() {
+  const L = LIVE;
+  if (!L) return;
+  $("talk").disabled = true;
+  liveState("Beende …");
+  try { L.dc && L.dc.readyState === "open" && L.dc.send(JSON.stringify({ type: "session.close" })); } catch (e) { /* egal */ }
+  if (L.id) {
+    try {
+      await fetch("/api/live/end", { method: "POST", headers: { "Content-Type": "application/json" },
+                                     body: JSON.stringify({ id: L.id }) });
+    } catch (e) { /* dann eben ohne Bestätigung */ }
+  }
+  finishLive(null);
+}
+
+// Ende - vom Knopf, vom Server (closed) oder von OpenAI (session.closed). Danach wird der
+// gespeicherte Verlauf neu gezeichnet: er enthält auch die vollständigen Tool-Ergebnisse.
+async function finishLive(ev) {
+  const L = LIVE;
+  if (!L) return;
+  LIVE = null;
+  cleanupLive(L);
+  resetTalk();
+  const reason = ev && ev.reason === "max_seconds" ? " (Zeitlimit erreicht)" : "";
+  const dauer = L.started ? " · " + fmtClock((Date.now() - L.started) / 1000) : "";
+  liveState("Gespräch beendet" + dauer + reason + ".");
+  setTimeout(() => { if (!LIVE) liveState(""); }, 8000);
+  $("loginner").innerHTML = "";
+  await loadHistory();
+  loadChats();
+}
+
+$("talk").onclick = () => (LIVE ? stopLive() : startLive());
+
 // --- Anmeldung -----------------------------------------------------------
 function keyMsg(text, cls) {
   const el = $("keymsg");

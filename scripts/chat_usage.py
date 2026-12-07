@@ -4,7 +4,7 @@ chat_usage.py – Token-Verbrauch des Web-Chats auszählen.
 
 Der Chat schreibt je Antwort eine Zeile nach .chat-usage.jsonl (FACTGRID_CHAT_USAGE):
 
-    {"ts": "2026-09-19T09:12:03", "user": "Olaf Simons", "model": "openai/gpt-5.6-luna",
+    {"ts": "2026-09-19T09:12:03", "user": "Olaf Simons", "model": "openai/gpt-6-luna",
      "input": 48213, "cached": 31002, "cache_write": 0, "output": 1877,
      "steps": 3, "seconds": 21.4, "chat": "5f3c…", "key": "profil"}
 
@@ -14,6 +14,10 @@ den Cache, `output` das Erzeugte, `steps` die Zahl der Requests im Tool-Loop. `k
 wer bezahlt hat: "profil" = eigener Schlüssel, "server" = der aus .env. Hat der Anbieter
 ein anderes Modell bedient als angefragt (datierter Schnappschuss, Umleitung), steht das
 zusätzlich in "model_api"; gezählt wird nach dem angefragten "model".
+
+Sprachgespräche (GPT-Live, chat/live.py) stehen als eine Zeile je Sitzung darin: "model" ist
+das Sprachmodell, die Tokens sind die des Backends ("backend"), und "voice_seconds" ist die
+Sprechdauer, nach der OpenAI die Sitzung abrechnet – sie erscheint als Spalte "Sprache".
 
     make usage                                  # alle Benutzer, ganzer Zeitraum
     python scripts/chat_usage.py --since 2026-09 --by user+model
@@ -75,11 +79,13 @@ def group(rows: list[dict], by: str) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for row in rows:
         name = " · ".join(keys[k](row) for k in teile)
-        eintrag = out.setdefault(name, dict.fromkeys(FIELDS, 0) | {"antworten": 0, "sekunden": 0.0})
+        eintrag = out.setdefault(name, dict.fromkeys(FIELDS, 0)
+                                 | {"antworten": 0, "sekunden": 0.0, "sprache": 0.0})
         for field in FIELDS:
             eintrag[field] += int(row.get(field, 0) or 0)
         eintrag["antworten"] += 1
         eintrag["sekunden"] += float(row.get("seconds", 0) or 0)
+        eintrag["sprache"] += float(row.get("voice_seconds", 0) or 0)   # GPT-Live, abgerechnete Sekunden
     return dict(sorted(out.items(), key=lambda kv: -(kv[1]["input"] + kv[1]["output"])))
 
 
@@ -89,15 +95,19 @@ def zahl(n) -> str:
 
 
 def table(gruppen: dict[str, dict], titel: str) -> str:
-    kopf = ("", "Antworten", "Eingabe", "davon Cache", "Cache neu", "Ausgabe", "Minuten")
+    # Die Spalte "Sprache" (Minuten GPT-Live) nur, wenn es Sprachgespräche gibt.
+    sprache = any(e.get("sprache") for e in gruppen.values())
+    kopf = ("", "Antworten", "Eingabe", "davon Cache", "Cache neu", "Ausgabe", "Minuten") \
+        + (("Sprache",) if sprache else ())
 
     def werte(name: str, e: dict) -> tuple[str, ...]:
         return (name, zahl(e["antworten"]), zahl(e["input"]), zahl(e["cached"]),
-                zahl(e["cache_write"]), zahl(e["output"]), zahl(e["sekunden"] / 60))
+                zahl(e["cache_write"]), zahl(e["output"]), zahl(e["sekunden"] / 60)) \
+            + ((f"{e.get('sprache', 0) / 60:.1f}".replace(".", ","),) if sprache else ())
 
     zeilen = [werte(name, e) for name, e in gruppen.items()]
-    spalten = (*FIELDS, "antworten", "sekunden")
-    zeilen.append(werte("Summe", {f: sum(e[f] for e in gruppen.values()) for f in spalten}))
+    spalten = (*FIELDS, "antworten", "sekunden", "sprache")
+    zeilen.append(werte("Summe", {f: sum(e.get(f, 0) for e in gruppen.values()) for f in spalten}))
     breite = [max(len(z[i]) for z in (kopf, *zeilen)) for i in range(len(kopf))]
 
     def zeile(v: tuple[str, ...]) -> str:
@@ -135,7 +145,9 @@ def main() -> None:
     print(table(gruppen, f"Token-Verbrauch des Web-Chats nach {args.by} ({zeitraum}, "
                          f"{len(rows)} Antworten)"))
     # Antworten ohne Zahlen würden die Summen still zu niedrig machen - lieber benennen.
-    ohne = [r for r in rows if not (int(r.get("input", 0) or 0) + int(r.get("output", 0) or 0))]
+    # Ein Sprachgespräch ohne Recherche hat keine Tokens, aber Sprechdauer - das ist keine Lücke.
+    ohne = [r for r in rows if not (int(r.get("input", 0) or 0) + int(r.get("output", 0) or 0))
+            and not float(r.get("voice_seconds", 0) or 0)]
     if ohne:
         print(f"\nHinweis: {len(ohne)} von {len(rows)} Antworten ohne Tokenzahlen "
               f"(zuletzt {ohne[-1]['ts'][:16]}, {ohne[-1].get('model', '?')}) – der Anbieter hat "

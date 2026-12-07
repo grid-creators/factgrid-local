@@ -30,6 +30,9 @@ $this->getCallbackUrl(); }`) und hängt oauth_token und oauth_verifier an - der 
 also trotzdem bei /api/oauth/callback. Nur ein Consumer MIT dem Haken darf eine eigene Adresse
 schicken; dafür gibt es FACTGRID_OAUTH_CALLBACK.
 
+Jede Anfrage nennt sich mit einem eigenen Benutzeragenten (UA weiter unten) – ohne den
+fängt die Sicherheitsprüfung vor dem Wiki sie ab, und statt der OAuth-Antwort kommt HTML.
+
 Nichts hier hängt an FastAPI; der Ablauf ist in chat/server.py verdrahtet und in
 tests/test_oauth.py gegen einen httpx-MockTransport (und die Beispielwerte aus der
 OAuth-Spezifikation) geprüft.
@@ -40,11 +43,22 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 from urllib.parse import parse_qsl, quote, urlencode, urlparse
 
 import httpx
+
+# Vor FactGrid steht mod_repudiator, ein Apache-Modul, das jeder Anfrage einen Ruf gibt
+# (Antwort-Header `x-reputation`) und schlecht beleumundete auf /rep-pow-challenge umleitet -
+# eine HTML-Seite, die eine Rechenaufgabe in JavaScript löst. Ein HTTP-Client löst sie nicht,
+# er bekommt statt der OAuth-Antwort die Seite. Den Ausschlag gibt der Benutzeragent:
+# `python-httpx/…` (die Vorgabe von httpx) kostet 200 Punkte, ein Browser-Name ebenfalls 100 -
+# ein Name, der das Werkzeug nennt, kostet nichts. Das ist zugleich, was die
+# User-Agent-Richtlinie von MediaWiki verlangt. Gleiche Form wie in scripts/fetch_dump.py;
+# nur ASCII, weil httpx Kopfzeilen so kodiert.
+UA = "factgrid-local-chat/0.1 (Anmeldung am Wiki per OAuth; ein Aufruf je Anmeldung)"
 
 
 class OAuthError(RuntimeError):
@@ -93,12 +107,28 @@ def signed_params(method: str, url: str, params: dict[str, str], consumer_key: s
 # ---------------------------------------------------------------------------
 # Antworten des Wikis
 # ---------------------------------------------------------------------------
+def _html_message(html: str) -> str:
+    """Sagen, welche Seite geantwortet hat - die ersten 300 Zeichen sind sonst Stylesheet.
+
+    Der häufige Fall ist die Sicherheitsprüfung von mod_repudiator (siehe UA oben); alles
+    andere ist meist eine Fehlerseite des Proxys davor."""
+    if "repudiator" in html[:2000].lower() or "rep-pow-challenge" in html:
+        return ("Die Sicherheitsprüfung des Servers (mod_repudiator) hat die Anfrage "
+                "abgefangen - sie kam nicht beim Wiki an.")
+    titel = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    return ("Statt einer Antwort kam eine HTML-Seite"
+            + (f': "{titel.group(1).strip()[:80]}"' if titel else " (ohne Titel)") + ".")
+
+
 def _message(text: str) -> str:
     """Fehlertext aus der JSON-Antwort von Special:OAuth (format=json)."""
+    text = text.strip()
+    if text.startswith("<"):
+        return _html_message(text)
     try:
         d = json.loads(text)
     except Exception:
-        return text.strip()[:300]
+        return text[:300]
     return str(d.get("message") or d.get("error") or text)[:300]
 
 
@@ -200,7 +230,8 @@ class MwOAuth:
                                self.key, self.secret, token, token_secret, nonce)
         try:
             async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport,
-                                         follow_redirects=True) as client:
+                                         follow_redirects=True,
+                                         headers={"User-Agent": UA}) as client:
                 res = await client.get(self.index_url, params=params)
         except httpx.HTTPError as e:
             raise OAuthError(f"{self.wiki} nicht erreichbar ({type(e).__name__}).")

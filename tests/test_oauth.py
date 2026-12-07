@@ -7,6 +7,7 @@ Identitäts-JWT (Signatur, Empfänger, Aussteller, Gültigkeit, Nonce) und der g
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -33,8 +34,8 @@ os.environ.update({
     "FACTGRID_CACHE_DIR": os.path.join(_TMP, "cache"),
     "FACTGRID_CHAT_PROFILES": os.path.join(_TMP, "profiles.json"),
     "FACTGRID_CHAT_HISTORY": os.path.join(_TMP, "history"),
-    "FACTGRID_CHAT_MODEL": "openai/gpt-5.6-luna",
-    "FACTGRID_CHAT_MODELS": "openai/gpt-5.6-luna",
+    "FACTGRID_CHAT_MODEL": "openai/gpt-6-luna",
+    "FACTGRID_CHAT_MODELS": "openai/gpt-6-luna",
     "FACTGRID_OAUTH_KEY": "", "FACTGRID_OAUTH_SECRET": "",
     "OPENAI_API_KEY": "", "DEEPSEEK_API_KEY": "", "ANTHROPIC_API_KEY": "",
     "OPENROUTER_API_KEY": "", "MW_DB_PASSWORD": "",
@@ -142,7 +143,33 @@ def test_both_token_formats_are_read():
     assert mwoauth._tokens("oauth_token=t&oauth_token_secret=g&oauth_callback_confirmed=true") == ("t", "g")
     _fehler(lambda: mwoauth._tokens('{"error": "mwoauth-oauth-exception", '
                                     '"message": "Invalid consumer key"}'), "Invalid consumer key")
-    _fehler(lambda: mwoauth._tokens("<html>Fehlerseite des Proxys</html>"), "html")
+    _fehler(lambda: mwoauth._tokens("<html><title>502 Bad Gateway</title></html>"),
+            "502 Bad Gateway")
+
+
+def test_every_request_names_itself():
+    """Vor FactGrid steht mod_repudiator und bewertet den Benutzeragenten: mit der Vorgabe
+    von httpx (`python-httpx/…`) wird die Anfrage auf eine Rechenaufgabe in JavaScript
+    umgeleitet und kommt nie beim Wiki an."""
+    gesehen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        gesehen.append(request.headers.get("user-agent", ""))
+        return httpx.Response(200, text=json.dumps({"key": REQ_TOKEN, "secret": REQ_SECRET}))
+
+    oauth = mwoauth.MwOAuth(KEY, SECRET, WIKI, transport=httpx.MockTransport(handler))
+    assert asyncio.run(oauth.initiate()) == (REQ_TOKEN, REQ_SECRET)
+    assert gesehen == [mwoauth.UA] and "httpx" not in mwoauth.UA
+    mwoauth.UA.encode("ascii")          # Kopfzeilen kodiert httpx als ASCII
+
+
+def test_the_security_check_is_reported_in_plain_words():
+    """Schlägt sie doch zu, kommt die Seite von /rep-pow-challenge. Deren erste 300 Zeichen
+    sind Stylesheet - die Meldung soll trotzdem sagen, was passiert ist."""
+    seite = ('<!doctype html><html lang="en"><head><meta charset="UTF-8">'
+             '<title>mod_repudiator</title><style>:root{--ui-gutter-x: 1.5rem;'
+             + "--ui-body-bg: #fff;" * 40 + "</style></head><body></body></html>")
+    _fehler(lambda: mwoauth._tokens(seite), "Sicherheitsprüfung")
 
 
 # ---------------------------------------------------------------------------
