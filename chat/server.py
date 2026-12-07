@@ -11,7 +11,8 @@ Vier Provider, ein Tool-Loop:
 
 Freigeschaltet sind nur die Modelle aus FACTGRID_CHAT_MODELS (Komma-Liste "anbieter/modell");
 FACTGRID_CHAT_MODEL ist die Vorauswahl. Der API-Schlüssel eines Anbieters kommt aus dem
-Benutzerprofil (.chat-profiles.json) oder – wenn dort keiner liegt – aus .env.
+Benutzerprofil (.chat-profiles.json, Dialog „Schlüssel“ oder `make keys`); auf den geteilten aus
+.env fällt der Chat nur mit FACTGRID_CHAT_SHARED_KEYS=1 zurück (oder ohne Anmeldung, lokal).
 
 Alle drei laufen über eine Cloud-API: Fragen und Query-Ergebnisse verlassen den Rechner,
 nur der QLever-Index bleibt lokal.
@@ -592,12 +593,46 @@ def server_key(provider: str) -> str:
     return os.environ.get(SERVER_KEY_VARS.get(provider, ""), "").strip()
 
 
+# Geteilte Schlüssel aus .env (OPENAI_API_KEY, DEEPSEEK_API_KEY, …) gelten im Chat nur noch mit
+# FACTGRID_CHAT_SHARED_KEYS=1. Sonst braucht jedes Konto einen eigenen im Profil (Dialog
+# „Schlüssel“ oder `make keys`), und wer keinen hat, wird gebeten, einen einzutragen oder sich an
+# FACTGRID_CHAT_KEY_CONTACT zu wenden. Ohne Anmeldung (offener Modus, nur 127.0.0.1) gibt es nur
+# den Admin - dort bleibt .env der Schlüssel. Telefon (SIP) und Briefing nehmen .env ohnehin direkt.
+SHARED_KEYS = os.environ.get("FACTGRID_CHAT_SHARED_KEYS", "0").strip().lower() in ("1", "yes", "on", "true", "ja")
+KEY_CONTACT = os.environ.get("FACTGRID_CHAT_KEY_CONTACT", "").strip()
+KEY_CONTACT_URL = os.environ.get("FACTGRID_CHAT_KEY_CONTACT_URL", "").strip()
+# Wo man beim Anbieter selbst einen Schlüssel anlegt (für den Hinweis im Dialog).
+KEY_PAGES = {"openai": "https://platform.openai.com/api-keys",
+             "deepseek": "https://platform.deepseek.com/api_keys"}
+
+
+def shared_keys_allowed() -> bool:
+    return SHARED_KEYS or not OAUTH.enabled
+
+
+def key_contact() -> dict | None:
+    """Ansprechperson für Schlüssel: Name und Link (Standard: ihre Diskussionsseite in FactGrid)."""
+    if not KEY_CONTACT:
+        return None
+    url = KEY_CONTACT_URL or f"{FACTGRID_BASE}/wiki/User_talk:{quote(KEY_CONTACT.replace(' ', '_'))}"
+    return {"name": KEY_CONTACT, "url": url}
+
+
+def missing_key_message(provider: str, purpose: str = "") -> str:
+    """Was jemand ohne eigenen Schlüssel zu sehen bekommt."""
+    text = (f"{purpose or 'Für ' + provider_label(provider)} brauchst du einen eigenen API-Schlüssel. "
+            f"Bitte trag ihn über den Knopf „Schlüssel“ ein")
+    contact = key_contact()
+    return text + (f" – oder wende dich an {contact['name']} ({contact['url']})." if contact else ".")
+
+
 def key_for(user: str, provider: str) -> tuple[str, str]:
-    """(Schlüssel, Quelle): erst das Benutzerprofil, sonst der Server-Schlüssel aus .env."""
+    """(Schlüssel, Quelle): das Benutzerprofil – und nur wenn geteilte Schlüssel erlaubt sind
+    (shared_keys_allowed), sonst der Server-Schlüssel aus .env."""
     key = user_key(user, provider)
     if key:
         return key, "profil"
-    key = server_key(provider)
+    key = server_key(provider) if shared_keys_allowed() else ""
     return (key, "server") if key else ("", "")
 
 
@@ -612,6 +647,8 @@ def backend_for(user: str, provider: str = ""):
         return None, f"Unbekannter Anbieter {provider!r}."
     key, _source = key_for(user, provider)
     if not key:
+        if not shared_keys_allowed():
+            return None, missing_key_message(provider)
         return None, (f"Kein API-Schlüssel für {provider_label(provider)} hinterlegt (Profil von {user!r} "
                       f"oder {SERVER_KEY_VARS.get(provider, '?')} in .env).")
     cached = _BACKEND_CACHE.get((user, provider, key))
@@ -1216,7 +1253,9 @@ async def chat(request: Request):
             yield f"data: {json.dumps({'type': 'error', 'message': 'Ungültige Gesprächs-ID.'})}\n\n"
             return
         if backend is None:
-            yield f"data: {json.dumps({'type': 'error', 'message': why})}\n\n"
+            # need_key: die Oberfläche öffnet danach den Schlüssel-Dialog für diesen Anbieter
+            need = provider if provider in BACKEND_CLASSES and not key_for(user, provider)[0] else ""
+            yield f"data: {json.dumps({'type': 'error', 'message': why, 'need_key': need}, ensure_ascii=False)}\n\n"
             return
         conv["model"] = model
         try:
@@ -1249,6 +1288,8 @@ def live_info(user: str) -> dict:
     if not live.ENABLED:
         return {"available": False, "why": "Sprechen ist abgeschaltet (FACTGRID_LIVE=0)."}
     if not (user and key_for(user, "openai")[0]):
+        if not shared_keys_allowed():
+            return {"available": False, "why": missing_key_message("openai", "Zum Sprechen (OpenAI)")}
         return {"available": False,
                 "why": "Zum Sprechen fehlt ein OpenAI-Schlüssel (im Profil oder OPENAI_API_KEY in .env)."}
     return {"available": True, "model": live.LIVE_MODEL, "backend": live.BACKEND_MODEL,
@@ -1473,7 +1514,9 @@ async def get_keys(request: Request, provider: str = ""):
         return JSONResponse({"error": "Unbekannter Anbieter."}, status_code=400)
     return {"user": user, "provider": p, "provider_label": provider_label(p),
             "model": CHAT_MODEL, "has_key": bool(user_key(user, p)),
-            "server_key": bool(server_key(p)), "key_var": SERVER_KEY_VARS.get(p, "")}
+            # server_key: nur wenn der geteilte Schlüssel aus .env hier auch wirklich gilt
+            "server_key": bool(server_key(p)) and shared_keys_allowed(), "key_var": SERVER_KEY_VARS.get(p, ""),
+            "contact": key_contact(), "key_page": KEY_PAGES.get(p, "")}
 
 
 @app.post("/api/keys")

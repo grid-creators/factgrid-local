@@ -246,10 +246,21 @@ DeepSeek-Request wieder eingesetzt (andere Anbieter ignorieren das Feld).
 **Freigeschaltet** sind nur die Modelle aus `FACTGRID_CHAT_MODELS` (Komma-Liste `anbieter/modell`, etwa
 `openai/gpt-6-luna,deepseek/deepseek-flash`), Vorauswahl ist `FACTGRID_CHAT_MODEL`; eine andere Modell-ID aus
 dem Browser wird serverseitig durch die Vorauswahl ersetzt. Den Schlüssel eines Anbieters nimmt der Server
-zuerst aus dem Benutzerprofil (Dialog „Schlüssel“, `.chat-profiles.json`) und sonst aus `.env`
-(`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, …) – so kann ein Anbieter für alle Angemeldeten über einen zentralen
-Schlüssel laufen, während ein anderer pro Person abgerechnet wird. Die Oberfläche zeigt je Modell, ob ein
+aus dem Benutzerprofil (Dialog „Schlüssel“, `.chat-profiles.json`): **jedes Konto braucht einen eigenen**.
+Auf den geteilten aus `.env` (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, …) fällt der Chat nur mit
+`FACTGRID_CHAT_SHARED_KEYS=1` zurück – und ohne Anmeldung, wo es nur den Admin auf 127.0.0.1 gibt; Telefon
+(SIP) und Wochenbriefing nehmen ihn ohnehin direkt. Wer keinen eigenen hat, bekommt statt einer Antwort die
+Bitte, einen einzutragen (mit Link zur Schlüsselseite des Anbieters), oder sich an `FACTGRID_CHAT_KEY_CONTACT`
+zu wenden – verlinkt ist deren FactGrid-Diskussionsseite, oder `FACTGRID_CHAT_KEY_CONTACT_URL` (etwa
+`mailto:…`); der Schlüssel-Dialog geht dann von selbst auf. Die Oberfläche zeigt je Modell, ob ein
 Schlüssel da ist, und der Schlüssel-Dialog gilt immer für den Anbieter des gewählten Modells.
+Als Admin trägt man die Profilschlüssel mit `make keys` (`scripts/user_keys.py`) ein: ohne Argument eine
+Übersicht, wer einen eigenen Schlüssel hat und wem er noch fehlt;
+`ARGS="set 'Olaf Simons'"` fragt für diese Person OpenAI und DeepSeek nacheinander ab, `ARGS="all --missing"`
+geht alle durch, denen noch einer fehlt, `ARGS="remove 'Olaf Simons' openai"` löscht ihn wieder. Eingegeben
+wird verdeckt, geprüft wird vor dem Speichern (GET /models), ein Schlüssel, der schon bei jemand anderem oder
+in `.env` steht, wird abgelehnt, und ein Name ohne FactGrid-Konto (MediaWiki-Datenbank) auch – mit Vorschlag.
+Wirkt ab der nächsten Frage, ohne Neustart.
 Anthropic und OpenAI melden ihre Modelle live, bei OpenRouter wäre die Liste mit einigen hundert Einträgen
 unbrauchbar – deshalb die Auswahl aus `.env`.
 Antworten werden als Markdown-Teilmenge gerendert (Überschriften, Listen, Zitate, Trennlinien, Codeblöcke,
@@ -383,7 +394,7 @@ weiterspinnen, das Original bleibt, wie es war.
 ### 3.6a Sprechen und Telefon – GPT-Live (`chat/live.py`)
 
 Neben dem Eingabefeld steht ein Knopf **„🎙 Sprechen“**, für alle Angemeldeten mit einem OpenAI-Schlüssel
-(Profil oder `OPENAI_API_KEY`). Dahinter steckt [GPT-Live](https://developers.openai.com/api/docs/guides/live)
+(eigener im Profil; `OPENAI_API_KEY` nur mit `FACTGRID_CHAT_SHARED_KEYS=1`). Dahinter steckt [GPT-Live](https://developers.openai.com/api/docs/guides/live)
 – nicht die ältere Realtime-API: eigene Endpunkte (`/v1/live/sessions`), eigenes Ereignismodell. Ein
 **Sprachmodell** (`FACTGRID_LIVE_MODEL`, Vorgabe `gpt-live-1.1`) hört zu und spricht; für alles, was
 Daten braucht, **delegiert** es an ein **Backend-Modell** über die Responses-API

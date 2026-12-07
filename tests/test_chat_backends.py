@@ -349,6 +349,48 @@ def test_shared_view_open_without_login():
         server.delete_chat(user, cid)
 
 
+def test_no_shared_key_once_logged_in():
+    """Mit FactGrid-Anmeldung gilt der geteilte Schlüssel aus .env nicht mehr (außer mit
+    FACTGRID_CHAT_SHARED_KEYS=1): wer keinen eigenen hat, wird gebeten, einen einzutragen oder
+    sich an die Ansprechperson zu wenden - im Chat, im Schlüssel-Dialog und beim Sprechen."""
+    from fastapi.testclient import TestClient
+    user = "Ohne Schlüssel"
+    server.OAUTH.key, server.OAUTH.secret = "consumer", "geheim"      # damit OAUTH.enabled gilt
+    contact = server.KEY_CONTACT
+    server.KEY_CONTACT = "Tinghui Duan"
+    try:
+        assert not server.shared_keys_allowed()
+        assert server.key_for(user, "deepseek") == ("", "")              # DEEPSEEK_API_KEY zählt nicht
+        backend, why = server.backend_for(user, "deepseek")
+        assert backend is None and "eigenen API-Schlüssel" in why and "Tinghui Duan" in why
+        assert "User_talk:Tinghui_Duan" in why and ".env" not in why
+        assert server.live_info(user)["available"] is False
+        assert all(not m["has_key"] for m in server.model_info(user))
+        sitzung = "sitzung-ohne-schluessel"
+        server.LOGINS[sitzung] = {"user": user, "expires": time.time() + 600}
+        with TestClient(server.app) as c:
+            c.cookies.set(server.COOKIE, sitzung)
+            k = c.get("/api/keys", params={"provider": "deepseek"}).json()
+            assert k["server_key"] is False and k["has_key"] is False
+            assert k["contact"]["name"] == "Tinghui Duan" and "deepseek.com" in k["key_page"]
+            r = c.post("/api/chat", json={"message": "Hallo", "model": "deepseek/deepseek-flash",
+                                          "session": "dddd1111-2222-4333-8444-555555555555"})
+            ev = json.loads(r.text.split("data: ", 1)[1].split("\n", 1)[0])
+            assert ev["type"] == "error" and ev["need_key"] == "deepseek" and "Tinghui Duan" in ev["message"]
+            assert c.get("/api/me").json()["has_key"] is False
+        # Ein eigener Schlüssel gilt wie bisher; mit FACTGRID_CHAT_SHARED_KEYS=1 auch wieder .env.
+        server.set_user_key(user, "sk-eigener", "deepseek")
+        assert server.key_for(user, "deepseek") == ("sk-eigener", "profil")
+        server.clear_user_key(user, "deepseek")
+        server.SHARED_KEYS = True
+        assert server.key_for(user, "deepseek") == ("sk-server-test", "server")
+    finally:
+        server.SHARED_KEYS = False
+        server.KEY_CONTACT = contact
+        server.OAUTH.key = server.OAUTH.secret = ""
+        server.LOGINS.clear()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

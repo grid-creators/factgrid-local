@@ -8,6 +8,7 @@
 #   make refresh    fetch + convert + index + Neustart (täglich 02:00 per ops/factgrid-refresh.timer)
 #   make mcp        MCP-Server im HTTP-Modus (für Open WebUI); Claude Code nutzt .mcp.json (stdio)
 #   make chat       Web-Chatbot mit Modellauswahl (Anthropic/OpenAI) auf Port 8177
+#   make keys       eigene OpenAI-/DeepSeek-Schlüssel je Chat-Benutzer (ARGS="set 'Olaf Simons'" | all | remove …)
 #   make usage      Token-Verbrauch des Web-Chats je Benutzer (ARGS="--by user+model --since 2026-09")
 #   make live-check Probelauf GPT-Live: nimmt OpenAI die Sprach-Sitzung des Chats an? (ARGS="--sip")
 #   make test       Unit-/Integrationstests ohne QLever (rdflib-Mock)
@@ -33,7 +34,7 @@ QLEVER     ?= qlever        # pipx install qlever
 # harte Grenze des QLever-Containers (Host hat 15 GB)
 CONTAINER_MEMORY ?= 11g
 
-.PHONY: fetch convert index start stop status ui refresh mcp chat usage live-check test smoke agent briefing \
+.PHONY: fetch convert index start stop status ui refresh mcp chat keys usage live-check test smoke agent briefing \
         briefing-send mwdb mwdb-list clean
 
 fetch:
@@ -95,6 +96,13 @@ mcp:
 chat:
 	cd mcp && uv sync --all-extras >/dev/null && uv run --all-extras python ../chat/server.py
 
+# Eigene API-Schlüssel je Benutzer (.chat-profiles.json), verdeckt eingegeben und vorher geprüft:
+#   make keys                                  Übersicht
+#   make keys ARGS="set 'Olaf Simons'"         OpenAI und DeepSeek für eine Person
+#   make keys ARGS="all --missing"             alle, denen noch ein eigener Schlüssel fehlt
+keys:
+	cd mcp && uv run --all-extras python ../scripts/user_keys.py $(ARGS)
+
 # Wer hat wie viele Tokens verbraucht (.chat-usage.jsonl). ARGS geht durch:
 #   make usage ARGS="--by user+model --since 2026-09"
 usage:
@@ -114,6 +122,7 @@ test:
 	cd mcp && uv run --all-extras python ../tests/test_live.py
 	cd mcp && uv run --all-extras python ../tests/test_oauth.py
 	cd mcp && uv run --all-extras python ../tests/test_usage.py
+	cd mcp && uv run --all-extras python ../tests/test_user_keys.py
 	cd mcp && uv run --all-extras python ../tests/test_briefing.py
 
 smoke:

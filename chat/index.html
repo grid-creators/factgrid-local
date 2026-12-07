@@ -191,6 +191,7 @@
   dialog.modal .msg { margin-top: 12px; font-size: 13px; }
   dialog.modal .msg.err { color: var(--err); }
   dialog.modal .msg.ok { color: var(--accent); }
+  dialog.modal p.need { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; color: var(--err); }
   .keylist { margin: 14px 0 0; border-top: 1px solid var(--border); padding-top: 10px; font-size: 13px; }
   .keylist div { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; }
   .keylist .state { color: var(--muted); }
@@ -249,6 +250,7 @@
       Der Schlüssel wird in deinem Profil gespeichert und nur für deine Fragen benutzt.
       Er geht an den lokalen Chat-Server und von dort an den Anbieter – nie zurück an den Browser.
     </p>
+    <p class="need" id="keyneed" hidden></p>
     <label for="keyval">Schlüssel für <span id="keyprovlabel">den Anbieter</span></label>
     <input type="password" id="keyval" autocomplete="off" spellcheck="false" placeholder="sk-…">
     <div class="msg" id="keymsg"></div>
@@ -833,6 +835,7 @@ async function send() {
         } else if (ev.type === "error") {
           answer.classList.remove("cursor");
           add("error", esc(ev.message));
+          if (ev.need_key) openKeys();       // ohne eigenen Schlüssel: gleich den Dialog dazu
         }
         $("log").scrollTop = $("log").scrollHeight;
       }
@@ -1092,14 +1095,32 @@ function keyProvider() {
   return m ? m.provider_id : "";
 }
 
+// Kein eigener Schlüssel und kein geteilter: bitten, einen einzutragen - mit Link zum Anbieter
+// und zur Ansprechperson (FACTGRID_CHAT_KEY_CONTACT).
+function keyNeed(d) {
+  const el = $("keyneed");
+  const link = (href, text) => {
+    const a = document.createElement("a");
+    a.href = href; a.target = "_blank"; a.rel = "noopener"; a.textContent = text;
+    return a;
+  };
+  el.textContent = "Für " + (d.provider_label || d.provider) + " brauchst du einen eigenen API-Schlüssel – ";
+  if (d.key_page) el.append(link(d.key_page, "beim Anbieter anlegen"), " und unten eintragen.");
+  else el.append("bitte unten eintragen.");
+  if (d.contact) el.append(" Oder wende dich an ", link(d.contact.url, d.contact.name), ".");
+  el.hidden = false;
+}
+
 async function openKeys() {
   keyMsg("", "");
+  $("keyneed").hidden = true;
   try {
     const d = await (await fetch("/api/keys?provider=" + encodeURIComponent(keyProvider()))).json();
     $("keyprovlabel").textContent = d.provider_label || d.provider || "den Anbieter";
     if (d.has_key) keyMsg("Ein eigener Schlüssel ist hinterlegt. Ein neuer ersetzt ihn.", "ok");
     else if (d.server_key) keyMsg("Für " + (d.provider_label || d.provider) + " ist ein Schlüssel auf dem Server hinterlegt (" +
                                   (d.key_var || ".env") + "). Ein eigener ist optional.", "ok");
+    else keyNeed(d);
     $("keydel").hidden = !d.has_key;
   } catch (e) { /* Dialog trotzdem oeffnen */ }
   $("keys").showModal();
@@ -1119,6 +1140,7 @@ async function saveKey() {
     if (!r.ok) { keyMsg(d.error || "Schlüssel abgelehnt.", "err"); return; }
     $("keyval").value = "";
     $("keydel").hidden = false;
+    $("keyneed").hidden = true;
     keyMsg("Schlüssel geprüft und im Profil gespeichert.", "ok");
     await loadModels();
   } catch (e) { keyMsg("Server nicht erreichbar.", "err"); }
