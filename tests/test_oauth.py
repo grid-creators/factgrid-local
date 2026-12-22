@@ -341,6 +341,51 @@ def test_next_stays_on_this_server():
         assert r.headers["location"] == "/"
 
 
+def test_downloads_need_a_login_and_serve_only_the_listed_files():
+    """/downloads: ohne Anmeldung zur Anmeldung (und danach zurück), angemeldet die Liste und die
+    Dateien - aber nur die aufgezählten. Der Roh-Dump im selben Baum bleibt unerreichbar."""
+    tmp = Path(tempfile.mkdtemp())
+    dumps, exports = tmp / "dumps", tmp / "downloads"
+    dumps.mkdir(), exports.mkdir()
+    (dumps / "2026-12-21.json.gz").write_bytes(b"json" * 100)
+    (dumps / "latest.json.gz").symlink_to("2026-12-21.json.gz")
+    (exports / "factgrid_edit_history_2026-12-22.sql.gz").write_bytes(b"sql" * 100)
+    (exports / "factgrid_edit_history_2026-12-22.sql.gz.sha256").write_text("abc  x\n")
+    (exports / "factgrid_mediawiki_2026-12-22.sql.gz").write_bytes(b"full" * 100)
+    (exports / "factgrid_mediawiki_2026-12-22.sql.gz.part").write_bytes(b"halb")
+    (exports / "daily_mediawiki_2026-12-22_01h00m_Tuesday.sql.gz").write_bytes(b"geheim")
+    vorher = server.DUMP_DIR, server.DOWNLOAD_DIR
+    server.DUMP_DIR, server.DOWNLOAD_DIR = dumps, exports
+    try:
+        with wiki(), TestClient(server.app) as c:
+            r = c.get("/downloads", follow_redirects=False)
+            assert r.status_code == 303 and r.headers["location"] == "/api/oauth/login?next=/downloads"
+            r = c.get("/downloads/factgrid_edit_history_2026-12-22.sql.gz", follow_redirects=False)
+            assert r.status_code == 303 and "next=/downloads/factgrid_edit_history" in r.headers["location"]
+            assert c.head("/downloads", follow_redirects=False).status_code == 401
+
+            _anmelden(c)
+            seite = c.get("/downloads").text
+            assert "factgrid_entities_2026-12-21.json.gz" in seite and "2026-12-22.sql.gz" in seite
+            assert "daily_mediawiki" not in seite and ".part" not in seite
+            assert seite.count(".sha256\">SHA-256</a>") == 1          # nur wo es eine gibt
+            assert seite.index("factgrid_mediawiki_2026-12-22") < seite.index("factgrid_edit_history_2026-12-22")
+            assert c.get("/downloads/factgrid_mediawiki_2026-12-22.sql.gz").content == b"full" * 100
+            assert c.get("/downloads/factgrid_mediawiki_2026-12-22.sql.gz.part").status_code == 404
+            r = c.get("/downloads/factgrid_entities_2026-12-21.json.gz")
+            assert r.status_code == 200 and r.content == b"json" * 100
+            assert r.headers["content-type"] == "application/gzip"
+            assert "attachment" in r.headers["content-disposition"]
+            r = c.get("/downloads/factgrid_edit_history_2026-12-22.sql.gz", headers={"Range": "bytes=0-2"})
+            assert r.status_code == 206 and r.content == b"sql"           # fortsetzbar
+            assert c.get("/downloads/factgrid_edit_history_2026-12-22.sql.gz.sha256").text == "abc  x\n"
+            for name in ("daily_mediawiki_2026-12-22_01h00m_Tuesday.sql.gz", "latest.json.gz",
+                         "2026-12-21.json.gz", "..%2Fdownloads%2Fdaily_mediawiki_2026-12-22_01h00m_Tuesday.sql.gz"):
+                assert c.get(f"/downloads/{name}").status_code == 404, name
+    finally:
+        server.DUMP_DIR, server.DOWNLOAD_DIR = vorher
+
+
 def test_without_a_consumer_the_chat_stays_open():
     """Rein lokaler Betrieb: keine Anmeldung, alle teilen sich ein Konto."""
     assert not server.OAUTH.enabled          # aus der Testumgebung: kein Schlüssel gesetzt

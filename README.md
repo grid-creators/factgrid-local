@@ -533,6 +533,40 @@ selbst, bereits gesetzte Variablen (etwa aus `.mcp.json`) gewinnen.
 Tests: `tests/test_mwdb.py` prüft Filter, Bereinigung, Tausch, Views und Rechte an einem synthetischen
 Mini-Dump in `factgrid_mw_test` (wird wieder gelöscht) und lässt die drei Tools darauf laufen.
 
+**Downloads.** Der Chat bietet unter `/downloads` (nur angemeldet, ohne Anmeldung geht es zur
+FactGrid-Anmeldung und danach zurück) drei Dateien an, alle in `FACTGRID_DOWNLOAD_DIR` (Default
+`/srv/data/factgrid/downloads`, je mit `.sha256`, ältere Exporte werden gelöscht) bzw. `dumps/`:
+
+* den JSON-Dump, aus dem der QLever-Index gebaut ist (`dumps/latest.json.gz`, als
+  `factgrid_entities_<datum>.json.gz`);
+* **die ganze MediaWiki-Datenbank ohne schützenswerte Inhalte**, `make mw-full-export`
+  (`scripts/mw_full_export.py`, ≈ 1 h, ≈ 20 GB): ein Durchgang durch den Roh-Dump, aus dem
+  `factgrid_mw` geladen ist (geprüft über `mw_meta`). Jede Tabelle steht mit ihrem Original-`CREATE
+  TABLE` darin; die Zeilen der Allowlist-Tabellen kommen bereinigt aus `factgrid_mw` (`user` nur mit
+  den öffentlichen Spalten, die übrigen bleiben leer); `slots`/`content`/`text` nur für Versionen, die
+  in `revision` stehen und deren Text nicht versteckt ist – der Roh-Dump enthält in `text` auch die
+  Inhalte gelöschter Seiten; `oldimage` ohne versteckte Dateiversionen, `wb_changes` nur für
+  vollständig sichtbare Versionen, `querycache` ohne die auf Beobachtungslisten beruhende Spezialseite
+  Unwatchedpages; Link-Tabellen, Suchindex und Caches unverändert (`PASS`). Alle
+  übrigen Tabellen – auch künftige – bleiben leer: Passwörter, E-Mails, IPs (`recentchanges`,
+  `ip_changes`, `log_search`, `block*`), Beobachtungslisten, Einstellungen, OAuth, Benachrichtigungen,
+  Sitzungen, Kontoanträge, `archive`/`filearchive`, Job-Queue. Am Ende der Datei steht je Tabelle,
+  was enthalten ist;
+* nur die Bearbeitungsgeschichte, `make mw-export` (`scripts/mw_export.sh`, 2–3 min, ≈ 1,6 GB): die
+  bereinigten Tabellen aus `factgrid_mw` ohne Versionsinhalte, als
+  `factgrid_edit_history_<datum>.sql.gz`. Bricht ab, wenn `factgrid_mw` eine unbekannte Tabelle oder
+  `user` mehr als die öffentlichen Spalten hat.
+
+**Der Roh-Dump aus `MW_DUMP_DIR` wird nie angeboten** – er ist die komplette Produktionsdatenbank.
+Ausgeliefert wird nur, was `_downloads()` in `chat/server.py` aufzählt; die Dateien sind per
+HTTP-Range fortsetzbar. Beide Exporte laufen täglich nach `make mwdb` (`ExecStartPost=make downloads`
+in `ops/factgrid-mwdb.service`): gibt es den Export zum geladenen Dump schon, passiert nichts
+(`FORCE=1` erzwingt), sonst wird er neu gebaut und der ältere danach gelöscht – es liegt also immer nur
+die neueste Fassung da. Reste abgebrochener Läufe (`*.part`) räumt der nächste Lauf weg, ein Lock
+verhindert zwei gleichzeitige Läufe. Platzbedarf: im Mittel ≈ 23 GB, während des Neubaus kurz das
+Doppelte (≈ 06:30–07:30).
+`tests/test_full_export.py` prüft den Export an einem synthetischen Roh-Dump bis zum Re-Import.
+
 ### 3.8 Wochenbriefing an die Liste – `scripts/weekly_briefing.py`
 
 Freitags 08:00 Ortszeit (`Europe/Berlin`) schickt `ops/factgrid-briefing.timer` ein Briefing über

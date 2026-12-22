@@ -1,6 +1,9 @@
 # /etc/systemd/system/factgrid-mwdb.service  (systemctl enable --now factgrid-mwdb.timer)
 # Lädt den neuesten MediaWiki-SQL-Dump aus MW_DUMP_DIR in die lokale MariaDB, sobald eine
 # neue Datei dort liegt; ein bereits geladener Dump wird übersprungen (mw_meta.dump_file).
+# Danach die Downloads (`make downloads`, README 3.7): Bearbeitungsgeschichte (≈ 3 min) und die ganze
+# Datenbank ohne schützenswerte Inhalte (≈ 1 h, ≈ 21 GB) zum geladenen Dump – nur wenn es sie noch
+# nicht gibt, ältere werden danach gelöscht. Type=oneshot hat kein Start-Zeitlimit.
 [Unit]
 Description=FactGrid lokal - MediaWiki-Datenbank (Bearbeitungsgeschichte) aus dem SQL-Dump laden
 After=mariadb.service
@@ -10,5 +13,6 @@ Requires=mariadb.service
 Type=oneshot
 WorkingDirectory=/srv/apps/factgrid_local
 ExecStart=/usr/bin/make mwdb
+ExecStartPost=/usr/bin/make downloads
 Nice=10
 IOSchedulingClass=idle

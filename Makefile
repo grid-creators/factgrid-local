@@ -35,7 +35,7 @@ QLEVER     ?= qlever        # pipx install qlever
 CONTAINER_MEMORY ?= 11g
 
 .PHONY: fetch convert index start stop status ui refresh mcp chat keys usage live-check test smoke agent briefing \
-        briefing-send mwdb mwdb-list clean
+        briefing-send mwdb mwdb-list mw-export mw-full-export downloads clean
 
 fetch:
 	$(PY) scripts/fetch_dump.py --dump-dir $(DUMPS)
@@ -118,6 +118,7 @@ test:
 	cd mcp && uv run --all-extras python ../tests/test_wb2rdf.py
 	cd mcp && uv run --all-extras python ../tests/test_mcp.py
 	cd mcp && uv run --all-extras python ../tests/test_mwdb.py
+	cd mcp && uv run --all-extras python ../tests/test_full_export.py
 	cd mcp && uv run --all-extras python ../tests/test_chat_backends.py
 	cd mcp && uv run --all-extras python ../tests/test_live.py
 	cd mcp && uv run --all-extras python ../tests/test_oauth.py
@@ -155,6 +156,20 @@ mwdb:
 
 mwdb-list:
 	$(PY) scripts/mw_load.py --list $(if $(MW_DUMP),--dump $(MW_DUMP))
+
+# Bearbeitungsgeschichte zum Herunterladen: factgrid_mw (bereinigt, nie der Roh-Dump) als
+# FACTGRID_DOWNLOAD_DIR/factgrid_edit_history_<datum>.sql.gz; der Chat zeigt sie unter /downloads.
+mw-export:
+	FORCE=$(FORCE) nice -n 10 ionice -c3 scripts/mw_export.sh
+
+# Die ganze MediaWiki-Datenbank zum Herunterladen, ohne schützenswerte Inhalte (README 3.7): Roh-Dump
+# + factgrid_mw → FACTGRID_DOWNLOAD_DIR/factgrid_mediawiki_<datum>.sql.gz (≈ 1 h, ≈ 20 GB).
+mw-full-export:
+	nice -n 10 ionice -c3 $(PY) scripts/mw_full_export.py $(if $(FORCE),--force)
+
+# Beide Exporte zum geladenen Dump; was schon da ist, wird übersprungen (FORCE=1 erzwingt), ältere
+# werden danach gelöscht. Läuft täglich nach `make mwdb` (ExecStartPost in ops/factgrid-mwdb.service).
+downloads: mw-export mw-full-export
 
 clean:
 	rm -rf $(QDIR)/factgrid.ttl.gz.part

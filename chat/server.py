@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import html
 import json
 import os
 import re
@@ -76,7 +77,7 @@ from urllib.parse import quote  # noqa: E402
 
 from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import (  # noqa: E402
-    FileResponse, JSONResponse, RedirectResponse, StreamingResponse,
+    FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse,
 )
 from fastmcp import Client  # noqa: E402
 
@@ -1031,6 +1032,9 @@ async def require_login(request: Request, call_next):
     if request.url.path in OPEN_PATHS or request.url.path.startswith(OPEN_PREFIXES):
         return await call_next(request)
     if _current_user(request) is None:
+        if request.method == "GET" and _is_download_path(request.url.path):
+            # Downloads öffnet man im Browser: dort zur Anmeldung und danach zurück
+            return RedirectResponse("/api/oauth/login?next=" + quote(request.url.path), status_code=303)
         return JSONResponse({"error": "Nicht angemeldet."}, status_code=401)
     return await call_next(request)
 
@@ -1151,6 +1155,117 @@ async def info():
     return {"base": field("Basis-IRI"), "endpoint": field("Abgefragt wird").replace("QLever unter ", ""),
             "dump_date": field("Datenstand").replace("Dump vom ", ""),
             "triples": field("Tripel"), "items": field("Items"), "text": text}
+
+
+# ---------------------------------------------------------------------------
+# Downloads (/downloads): die Daten dieses Spiegels, nur für Angemeldete.
+#   * der JSON-Dump, aus dem der QLever-Index gebaut ist (dumps/latest.json.gz; dieselben
+#     öffentlichen Daten wie unter database.factgrid.de/dumps/)
+#   * die ganze MediaWiki-Datenbank ohne schützenswerte Inhalte (scripts/mw_full_export.py:
+#     alle Versionen mit Inhalt, private Tabellen leer, Gelöschtes und Verstecktes entfernt)
+#   * nur die Bearbeitungsgeschichte (scripts/mw_export.sh: die bereinigten Tabellen aus
+#     factgrid_mw, ohne Versionsinhalte - klein).
+#   Der Roh-Dump in MW_DUMP_DIR ist die komplette Produktionsdatenbank (Passwort-Hashes,
+#   E-Mails, IPs) und wird hier NIE angeboten.
+# Ausgeliefert wird nur, was _downloads() aufzählt: der Name im Pfad ist ein Schlüssel in
+# dieser Liste, kein Dateipfad.
+# ---------------------------------------------------------------------------
+DUMP_DIR = Path(os.environ.get("FACTGRID_DUMP_DIR", str(ROOT / "dumps")))
+DOWNLOAD_DIR = Path(os.environ.get("FACTGRID_DOWNLOAD_DIR", "/srv/data/factgrid/downloads"))
+EXPORT_NAME = re.compile(r"^factgrid_(mediawiki|edit_history)_(\d{4}-\d{2}-\d{2})\.sql\.gz(\.sha256)?$")
+
+
+def _is_download_path(path: str) -> bool:
+    return path == "/downloads" or path.startswith("/downloads/")
+
+
+def _downloads() -> dict[str, dict]:
+    """Angebotene Dateien, Name in der URL → {path, kind (json|mediawiki|edit_history|sha256), date}."""
+    out: dict[str, dict] = {}
+    latest = DUMP_DIR / "latest.json.gz"
+    if latest.is_file():
+        real = latest.resolve()
+        m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.json\.gz", real.name)
+        if m:
+            out[f"factgrid_entities_{m.group(1)}.json.gz"] = {"path": real, "kind": "json",
+                                                               "date": m.group(1)}
+    if DOWNLOAD_DIR.is_dir():
+        # die ganze Datenbank vor der Teilmenge
+        for p in sorted(DOWNLOAD_DIR.iterdir(), key=lambda p: ("edit_history" in p.name, p.name)):
+            m = EXPORT_NAME.match(p.name)
+            if m and p.is_file():
+                out[p.name] = {"path": p, "kind": "sha256" if m.group(3) else m.group(1), "date": m.group(2)}
+    return out
+
+
+def _size(n: int) -> str:
+    return (f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB").replace(".", ",")
+
+
+@app.get("/downloads")
+async def downloads_page():
+    files = _downloads()
+    rows = []
+    for name, f in files.items():
+        if f["kind"] == "sha256":
+            continue
+        n = html.escape(name)
+        if f["kind"] == "json":
+            what = ("Alle Items und Properties als Wikibase-JSON (ein Array, eine Entität pro Zeile). "
+                    "Derselbe Dump, aus dem der QLever-Index dieses Chats gebaut ist; das Original "
+                    "liegt unter <a href=\"https://database.factgrid.de/dumps/\">database.factgrid.de/dumps</a>.")
+        elif f["kind"] == "mediawiki":
+            what = ("Die ganze MediaWiki-Datenbank als MariaDB-SQL: alle Tabellen, jede Version jeder Seite "
+                    "mit ihrem Inhalt (bei Items das Wikibase-JSON), Bearbeitungsgeschichte, Logbuch, Links, "
+                    "Suchindex. Entfernt sind nur schützenswerte Inhalte: Passwörter, E-Mail- und "
+                    "IP-Adressen, Beobachtungslisten, Einstellungen, Benachrichtigungen, Kontoanträge, "
+                    "Sperren, gelöschte Seiten und Dateien, versteckte und unterdrückte Versionen und "
+                    "Logbucheinträge; diese Tabellen sind leer angelegt. Benutzer nur mit Name, Registrierung "
+                    "und Zahl der Bearbeitungen. Am Ende der Datei steht, was je Tabelle enthalten ist. "
+                    f"Import: <code>zcat {n} | mariadb factgrid</code>")
+        else:
+            what = ("Nur die Bearbeitungsgeschichte (Teilmenge der Datei darüber, ohne Versionsinhalte): "
+                    "Versionen, Seiten, Benutzer (nur Name, Registrierung, Zahl der Bearbeitungen, Gruppen), "
+                    "Bearbeitungskommentare, Logbuch, Markierungen, Weiterleitungen, Wikibase-Termtabellen. "
+                    "Ohne private Daten; unterdrückte Einträge sind entfernt. Import: "
+                    f"<code>zcat {n} | mariadb factgrid_mw</code>")
+        if f"{name}.sha256" in files:
+            what += f" · <a href=\"/downloads/{n}.sha256\">SHA-256</a>"
+        rows.append(f"<tr><td><a href=\"/downloads/{n}\" download>{n}</a></td>"
+                    f"<td class=\"num\">{_size(f['path'].stat().st_size)}</td>"
+                    f"<td>{html.escape(f['date'])}</td><td>{what}</td></tr>")
+    body = ("<table><thead><tr><th>Datei</th><th>Größe</th><th>Stand</th><th>Inhalt</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>") if rows else "<p>Zurzeit liegen keine Dateien bereit.</p>"
+    page = f"""<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow"><title>FactGrid lokal – Downloads</title>
+<style>
+body {{ font: 15px/1.5 system-ui, sans-serif; max-width: 62rem; margin: 2rem auto; padding: 0 1rem; color: #222; }}
+table {{ border-collapse: collapse; width: 100%; }}
+th, td {{ text-align: left; vertical-align: top; padding: .5rem .6rem; border-bottom: 1px solid #ddd; }}
+td.num {{ white-space: nowrap; text-align: right; }}
+code {{ font-size: 13px; background: #f3f3f3; padding: 0 .25rem; }}
+</style></head><body>
+<h1>Downloads</h1>
+<p>Die Daten dieses FactGrid-Spiegels zum Herunterladen. „Stand“ ist das Datum des FactGrid-Dumps,
+aus dem die Datei stammt; Änderungen danach fehlen.
+<a href="/">Zurück zum Chat</a></p>
+{body}
+</body></html>"""
+    return HTMLResponse(page, headers={"X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store"})
+
+
+@app.get("/downloads/{name}")
+async def download_file(name: str):
+    f = _downloads().get(name)
+    if f is None:
+        return JSONResponse({"error": "Diese Datei gibt es hier nicht."}, status_code=404)
+    sha = f["kind"] == "sha256"
+    # X-Accel-Buffering: nginx reicht die Bytes durch, statt GB-weise zwischenzuspeichern
+    return FileResponse(f["path"], filename=name,
+                        media_type="text/plain; charset=utf-8" if sha else "application/gzip",
+                        content_disposition_type="inline" if sha else "attachment",
+                        headers={"X-Accel-Buffering": "no", "X-Robots-Tag": "noindex, nofollow"})
 
 
 def _chat_user(request: Request) -> str:
